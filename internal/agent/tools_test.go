@@ -3,12 +3,15 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/jameynakama/whatnow/internal/domain"
+	"github.com/jameynakama/whatnow/internal/integrations"
 	"github.com/jameynakama/whatnow/internal/llm"
 	"github.com/jameynakama/whatnow/internal/service"
 )
@@ -21,7 +24,7 @@ func TestEveryToolIsOffered(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	want := []string{"list_tasks", "create_task", "update_task", "complete_task", "drop_task", "push_task", "add_blocker",
-		"remove_blocker", "create_event", "update_event", "delete_event", "replan", "what_now", "set_pace", "undo_last"}
+		"remove_blocker", "create_event", "update_event", "delete_event", "replan", "what_now", "set_pace", "undo_last", "ticket_details"}
 	if diff := cmp.Diff(want, names); diff != "" {
 		t.Errorf("tools (-want +got):\n%s", diff)
 	}
@@ -202,5 +205,141 @@ func TestUndoLastLeavesThisTurnAlone(t *testing.T) {
 	got = results(t, f, call("c4", "undo_last", map[string]any{}), call("c5", "undo_last", map[string]any{}))
 	if got[0].IsError || !got[1].IsError {
 		t.Errorf("undoing until nothing is left: %+v", got)
+	}
+}
+
+// askDetails runs one ticket_details call and returns what the model got back and the chip.
+func askDetails(t *testing.T, f *fixture, keys []string) (llm.ToolResult, domain.ToolUse) {
+	t.Helper()
+	f.model.replies = append(f.model.replies, calls(call("c1", "ticket_details", map[string]any{"keys": keys})), text("ok"))
+	reply := f.send(t, "go")
+	msgs := f.model.chats[len(f.model.chats)-1].Messages
+	return msgs[len(msgs)-1].ToolResults[0], reply.Tools[0]
+}
+
+func TestTicketDetailsAsksForTheFoldedKeys(t *testing.T) {
+	tests := []struct {
+		name       string
+		keys       []string
+		wantAsked  []string
+		wantResult string
+		wantChip   string
+	}{
+		{"a key on no task", []string{"ACME-9"}, []string{"ACME-9"},
+			`{"details":[{"key":"ACME-9","text":"Blocked on review"}],"none":[]}`, "Looked up ACME-9"},
+		{"a lowercase key", []string{" acme-7 "}, []string{"acme-7"},
+			`{"details":[{"key":"acme-7","text":"In review"}],"none":[]}`, "Looked up acme-7"},
+		{"several keys, one unknown", []string{"ACME-7", " acme-7 ", "", "NOPE-1"}, []string{"ACME-7", "NOPE-1"},
+			`{"details":[{"key":"ACME-7","text":"In review"}],"none":["NOPE-1"]}`, "Looked up 2 tickets"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			var asked [][]string
+			f.planner.SetTicketDetails(func(_ context.Context, keys []string) (map[string]string, error) {
+				asked = append(asked, keys)
+				return map[string]string{"ACME-7": "In review", "ACME-9": "Blocked on review"}, nil
+			})
+
+			got, chip := askDetails(t, f, tt.keys)
+			if diff := cmp.Diff([][]string{tt.wantAsked}, asked); diff != "" {
+				t.Errorf("requests (-want +got):\n%s", diff)
+			}
+			if got.IsError || got.Content != tt.wantResult {
+				t.Errorf("result = %+v, want %s", got, tt.wantResult)
+			}
+			if chip.Label != tt.wantChip || chip.Error != "" {
+				t.Errorf("chip = %+v, want %q", chip, tt.wantChip)
+			}
+		})
+	}
+}
+
+func TestTicketDetailsAcceptsFiftyDistinctKeys(t *testing.T) {
+	f := newFixture(t)
+	var want, raw []string
+	for i := 1; i <= 50; i++ {
+		key := fmt.Sprintf("ACME-%d", i)
+		want = append(want, key)
+		raw = append(raw, key)
+	}
+	// Blanks and repeats push the raw list past 50 without adding a distinct key.
+	raw = append(raw, "", "  ", "acme-1", " ACME-50 ")
+	var asked [][]string
+	f.planner.SetTicketDetails(func(_ context.Context, keys []string) (map[string]string, error) {
+		asked = append(asked, keys)
+		return map[string]string{"ACME-1": "In review"}, nil
+	})
+
+	got, chip := askDetails(t, f, raw)
+	if diff := cmp.Diff([][]string{want}, asked); diff != "" {
+		t.Errorf("requests (-want +got):\n%s", diff)
+	}
+	var res struct {
+		Details []struct{ Key, Text string }
+		None    []string
+	}
+	if err := json.Unmarshal([]byte(got.Content), &res); err != nil || got.IsError {
+		t.Fatalf("result = %+v, err = %v", got, err)
+	}
+	if len(res.Details) != 1 || res.Details[0].Key != "ACME-1" || len(res.None) != 49 {
+		t.Errorf("result = %+v", res)
+	}
+	if chip.Label != "Looked up 50 tickets" || chip.Error != "" {
+		t.Errorf("chip = %+v", chip)
+	}
+}
+
+func TestTicketDetailsFailsBeforeAnyRequest(t *testing.T) {
+	many := make([]string, 51)
+	for i := range many {
+		many[i] = fmt.Sprintf("ACME-%d", i+1)
+	}
+	notSetUp := "Ticket details aren't set up. Add a details address to the Ticket feed in settings."
+	tests := []struct {
+		name string
+		// lookup is nil when no lookup is set.
+		lookup func() (map[string]string, error)
+		keys   []string
+		// wantCalls is how many times the lookup runs. Keys that fail the checks never reach it.
+		wantCalls int
+		want      string
+	}{
+		{"no lookup is set", nil, []string{"ACME-7"}, 0, notSetUp},
+		{"no integration answers", func() (map[string]string, error) { return nil, integrations.ErrNoDetails },
+			[]string{"ACME-7"}, 1, notSetUp},
+		{"no keys", func() (map[string]string, error) { return nil, nil }, []string{" "}, 0, "Name at least one ticket key"},
+		{"too many keys", func() (map[string]string, error) { return nil, nil }, many, 0, "Ask for at most 50 ticket keys at once"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			lookups := 0
+			if tt.lookup != nil {
+				f.planner.SetTicketDetails(func(context.Context, []string) (map[string]string, error) {
+					lookups++
+					return tt.lookup()
+				})
+			}
+
+			got, chip := askDetails(t, f, tt.keys)
+			if !got.IsError || got.Content != tt.want || chip.Error != tt.want || chip.Label != "ticket_details" {
+				t.Errorf("result = %+v, chip = %+v, want %q", got, chip, tt.want)
+			}
+			if lookups != tt.wantCalls {
+				t.Errorf("%d lookups, want %d", lookups, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestTicketDetailsReportsAFailedLookup(t *testing.T) {
+	f := newFixture(t)
+	sentence := "Can't reach the ticket details address — is it running?"
+	f.planner.SetTicketDetails(func(context.Context, []string) (map[string]string, error) { return nil, errors.New(sentence) })
+
+	got, chip := askDetails(t, f, []string{"ACME-7"})
+	if !got.IsError || got.Content != sentence || chip.Error != sentence {
+		t.Errorf("result = %+v, chip = %+v, want %q", got, chip, sentence)
 	}
 }

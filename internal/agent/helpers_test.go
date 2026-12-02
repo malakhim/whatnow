@@ -76,10 +76,11 @@ func (m *model) Complete(_ context.Context, req llm.Request) (string, error) {
 }
 
 type fixture struct {
-	svc   *service.Service
-	hub   *stream.Hub
-	agent *agent.Agent
-	model *model
+	svc     *service.Service
+	hub     *stream.Hub
+	agent   *agent.Agent
+	planner *planner.Planner
+	model   *model
 	// configured false means no provider is set up.
 	configured bool
 	// client, when set, answers instead of model.
@@ -107,7 +108,8 @@ func newFixture(t *testing.T, replies ...any) *fixture {
 		}
 		return f.model, s.Config(), s, nil
 	}
-	f.agent = agent.New(f.svc, f.hub, planner.New(f.svc, f.hub, client, loc, now), loc, now)
+	f.planner = planner.New(f.svc, f.hub, client, loc, now)
+	f.agent = agent.New(f.svc, f.hub, f.planner, loc, now)
 	return f
 }
 

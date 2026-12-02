@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jameynakama/whatnow/internal/domain"
+	"github.com/jameynakama/whatnow/internal/integrations"
 	js "github.com/jameynakama/whatnow/internal/jsonschema"
 	"github.com/jameynakama/whatnow/internal/llm"
 	"github.com/jameynakama/whatnow/internal/planner"
@@ -89,6 +90,8 @@ var tools = []tool{
 			js.Prop("note", js.String("What's on their mind, if they said, or empty."))), setPace},
 	{"undo_last", "Take back the most recent change you or the automatic cleanup made, as a whole. Changes from this reply are left alone.",
 		js.Object(), undoLast},
+	{"ticket_details", "Get live details for ticket keys, such as a ticket's status and progress. Use it for a ticket on no task, or one whose task has no ticket line.",
+		js.Object(js.Prop("keys", js.Array(js.String("A ticket key, such as ABC-123.")))), ticketDetails},
 }
 
 func toolDefs() []llm.Tool {
@@ -515,6 +518,74 @@ func setPace(ctx context.Context, t *turn, input json.RawMessage) (string, any, 
 		return "", nil, err
 	}
 	return fmt.Sprintf("Pace set to %q", day.Pace.Label()), day, nil
+}
+
+// maxTicketKeys caps one ticket_details call, as the planner caps one lookup.
+const maxTicketKeys = 50
+
+var (
+	errNoTicketKeys      = errors.New("Name at least one ticket key")
+	errTooManyTicketKeys = errors.New("Ask for at most 50 ticket keys at once")
+	errNoTicketDetails   = errors.New("Ticket details aren't set up. Add a details address to the Ticket feed in settings.")
+)
+
+// ticketKeys trims the model's keys, drops blanks, and folds repeats that differ only in case. It
+// keeps the first spelling of each.
+func ticketKeys(keys []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if folded := strings.ToUpper(k); k != "" && !seen[folded] {
+			seen[folded] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func ticketDetails(ctx context.Context, t *turn, input json.RawMessage) (string, any, error) {
+	in, err := args[struct {
+		Keys []string `json:"keys"`
+	}](input)
+	if err != nil {
+		return "", nil, err
+	}
+	keys := ticketKeys(in.Keys)
+	switch {
+	case len(keys) == 0:
+		return "", nil, errNoTicketKeys
+	case len(keys) > maxTicketKeys:
+		return "", nil, errTooManyTicketKeys
+	}
+	texts, err := t.agent.planner.TicketDetails(ctx, keys)
+	if errors.Is(err, integrations.ErrNoDetails) {
+		return "", nil, errNoTicketDetails
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	type detail struct {
+		Key  string `json:"key"`
+		Text string `json:"text"`
+	}
+	// Empty slices, not nil, so the model reads [] and not null.
+	out := struct {
+		Details []detail `json:"details"`
+		None    []string `json:"none"`
+	}{[]detail{}, []string{}}
+	for _, k := range keys {
+		if text := texts[strings.ToUpper(k)]; text != "" {
+			out.Details = append(out.Details, detail{k, text})
+		} else {
+			out.None = append(out.None, k)
+		}
+	}
+	label := fmt.Sprintf("Looked up %d tickets", len(keys))
+	if len(keys) == 1 {
+		label = "Looked up " + keys[0]
+	}
+	return label, out, nil
 }
 
 func undoLast(ctx context.Context, t *turn, _ json.RawMessage) (string, any, error) {
