@@ -646,15 +646,22 @@ func TestDetailsErrors(t *testing.T) {
 	}
 }
 
+// untilHangUp blocks until the client gives up. The server only notices a hang-up on a POST after
+// its body is read, so a handler that waits on the request's context must read the body first.
+func untilHangUp(r *http.Request) {
+	io.Copy(io.Discard, r.Body)
+	<-r.Context().Done()
+}
+
 // The caller's deadline stands in for the lookup's own 5 seconds, which TestDetailsWaitsFiveSeconds
 // covers, so these cases need not wait.
 func TestDetailsIsSlow(t *testing.T) {
 	cases := map[string]http.HandlerFunc{
-		"No answer": func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+		"No answer": func(w http.ResponseWriter, r *http.Request) { untilHangUp(r) },
 		"Half an answer": func(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(`{"details": [`))
 			w.(http.Flusher).Flush()
-			<-r.Context().Done()
+			untilHangUp(r)
 		},
 	}
 	for name, handler := range cases {
@@ -677,7 +684,7 @@ func TestDetailsWaitsFiveSeconds(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits 5 seconds")
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { untilHangUp(r) }))
 	t.Cleanup(srv.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -697,7 +704,7 @@ func TestAHugeDetailsAnswerIsNotReadToTheEnd(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(paddedDetails(1<<20 + 1)))
 		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+		untilHangUp(r)
 	}))
 	t.Cleanup(srv.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
