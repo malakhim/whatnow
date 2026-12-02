@@ -1,6 +1,7 @@
 package prompt_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -60,5 +61,78 @@ Eligible tasks, as #<id> title:
 `
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestFactsRenderTicketDetails(t *testing.T) {
+	now := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	f := facts.Facts{
+		Now:    now,
+		DayEnd: now.Add(8 * time.Hour),
+		Tasks: []facts.TaskFacts{
+			{
+				Task:        domain.Task{ID: 12, Title: "Fix the login"},
+				Annotations: []string{"due today"},
+				Tickets:     []facts.TicketLine{{Label: "ACME-7", Text: "Story, In Progress. 3 of 8 tasks done."}},
+			},
+			// ACME-9 had no details, so the task carries one line for ACME-7 only.
+			{
+				Task:    domain.Task{ID: 13, Title: "Review the invoice flow"},
+				Tickets: []facts.TicketLine{{Label: "ACME-7", Text: "Story, In Progress. 3 of 8 tasks done."}},
+			},
+			{Task: domain.Task{ID: 14, Title: "water plants"}},
+		},
+	}
+	want := `Now: Monday 2026-10-05 09:00 (UTC). The working day ends at 17:00.
+Free time left today: none
+
+Today's events:
+(none)
+
+Eligible tasks, as #<id> title:
+#12 Fix the login
+  - due today
+  - ticket ACME-7: Story, In Progress. 3 of 8 tasks done.
+#13 Review the invoice flow
+  - ticket ACME-7: Story, In Progress. 3 of 8 tasks done.
+#14 water plants
+`
+	if got := prompt.Facts(f); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestFactsRenderUnavailableTicketDetails(t *testing.T) {
+	now := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	f := facts.Facts{
+		Now:                now,
+		DayEnd:             now.Add(8 * time.Hour),
+		Tasks:              []facts.TaskFacts{{Task: domain.Task{ID: 12, Title: "Fix the login"}}},
+		TicketsUnavailable: true,
+	}
+	want := `Now: Monday 2026-10-05 09:00 (UTC). The working day ends at 17:00.
+Free time left today: none
+
+Today's events:
+(none)
+
+Eligible tasks, as #<id> title:
+#12 Fix the login
+Ticket details aren't available just now.
+`
+	if got := prompt.Facts(f); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestFactsRenderNoTicketTextWithoutDetails(t *testing.T) {
+	now := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	got := prompt.Facts(facts.Facts{
+		Now:    now,
+		DayEnd: now.Add(8 * time.Hour),
+		Tasks:  []facts.TaskFacts{{Task: domain.Task{ID: 12, Title: "Fix the login"}}},
+	})
+	if strings.Contains(strings.ToLower(got), "ticket") {
+		t.Errorf("context mentions tickets with no details and no failure:\n%s", got)
 	}
 }

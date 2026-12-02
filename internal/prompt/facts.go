@@ -61,6 +61,12 @@ func Facts(f facts.Facts) string {
 		for _, a := range tf.Annotations {
 			fmt.Fprintf(&b, "  - %s\n", a)
 		}
+		for _, tl := range tf.Tickets {
+			fmt.Fprintf(&b, "  - ticket %s: %s\n", tl.Label, tl.Text)
+		}
+	}
+	if f.TicketsUnavailable {
+		b.WriteString("Ticket details aren't available just now.\n")
 	}
 	return b.String()
 }
