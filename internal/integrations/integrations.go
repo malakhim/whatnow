@@ -4,8 +4,13 @@ package integrations
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrNoDetails means no integration is set up to answer ticket details, so a caller carries on
+// without them rather than reporting a failure.
+var ErrNoDetails = errors.New("no integration answers ticket details")
 
 type Integration interface {
 	// ID names the integration in URLs, storage, and the events it pulls, such as "gcal".
@@ -20,6 +25,13 @@ type Integration interface {
 
 // Pushable is an integration the user's computer can send to, such as a Jira behind a VPN.
 type Pushable interface{ Pushable() }
+
+// Detailer is an integration that can look up live details for ticket keys. Details returns text by
+// key, with keys trimmed and upper-cased, and leaves out a key it has nothing for. It returns
+// ErrNoDetails when the integration isn't set up to answer.
+type Detailer interface {
+	Details(ctx context.Context, cfg Config, keys []string) (map[string]string, error)
+}
 
 // Pulls is what an integration brings in.
 type Pulls string

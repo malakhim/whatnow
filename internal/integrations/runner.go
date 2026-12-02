@@ -3,6 +3,7 @@ package integrations
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -345,6 +346,39 @@ func (r *Runner) config(ctx context.Context, in Integration, s saved) (Config, e
 		}
 	}
 	return cfg, nil
+}
+
+// TicketDetails asks the first integration that is on and can look up details. An integration that
+// is off or not ready isn't called, and one that returns ErrNoDetails, such as a feed with no
+// details address, passes to the next. When none answers, the result is ErrNoDetails.
+func (r *Runner) TicketDetails(ctx context.Context, keys []string) (map[string]string, error) {
+	for _, in := range r.all {
+		d, ok := in.(Detailer)
+		if !ok {
+			continue
+		}
+		v, err := r.view(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		if !v.On() {
+			continue
+		}
+		s, err := load(ctx, r.db, in.ID())
+		if err != nil {
+			return nil, err
+		}
+		cfg, err := r.config(ctx, in, s)
+		if err != nil {
+			return nil, err
+		}
+		details, err := d.Details(ctx, cfg, keys)
+		if errors.Is(err, ErrNoDetails) {
+			continue
+		}
+		return details, err
+	}
+	return nil, ErrNoDetails
 }
 
 // PullResult is what a pull brought in, by source, with each event's ID in whatnow. A source that
