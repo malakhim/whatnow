@@ -40,6 +40,8 @@ type Planner struct {
 	mu sync.Mutex
 	// fills keeps reflection writers to one per day.
 	fills *fills
+	// details looks up live ticket details. It is nil until SetTicketDetails sets it.
+	details func(ctx context.Context, keys []string) (map[string]string, error)
 }
 
 const maxTokens = 8192
@@ -133,6 +135,10 @@ func (p *Planner) gather(ctx context.Context, withModel bool) (state, error) {
 	}
 	st.facts = facts.Compute(facts.Input{Now: now, Loc: p.loc, EndOfDay: st.settings.EndOfDay, Tasks: tasks,
 		Blockers: blockers, Events: events, PushCounts: pushes, Musts: musts})
+	// st.model is set only when withModel is true, so a move by hand or today's list never waits.
+	if st.model != nil && p.details != nil {
+		p.addTicketDetails(ctx, &st.facts)
+	}
 	return st, nil
 }
 
