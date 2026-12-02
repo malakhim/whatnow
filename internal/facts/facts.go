@@ -33,11 +33,20 @@ type Gap struct {
 
 func (g Gap) Duration() time.Duration { return g.End.Sub(g.Start) }
 
+// TicketLine is a ticket's live details, shown under the task that holds the ref.
+type TicketLine struct {
+	Label string
+	Text  string
+}
+
 type TaskFacts struct {
 	Task domain.Task
 	// BlockedBy lists the open tasks this one waits on.
 	BlockedBy   []int64
 	Annotations []string
+	// Tickets are the details of the task's refs, one line per distinct label that has details.
+	// Compute leaves them empty: the caller fills them after a lookup.
+	Tickets []TicketLine
 }
 
 type Facts struct {
@@ -50,6 +59,9 @@ type Facts struct {
 	Gaps []Gap
 	// Tasks are the eligible tasks: dated ones by due date, then undated ones, each oldest first.
 	Tasks []TaskFacts
+	// TicketsUnavailable is set when a details lookup failed, so the model can tell a ticket
+	// with nothing to report from a lookup that returned nothing.
+	TicketsUnavailable bool
 }
 
 // Task returns an eligible task's facts.

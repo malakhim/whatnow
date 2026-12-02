@@ -716,3 +716,131 @@ func TestViewPushable(t *testing.T) {
 		}
 	}
 }
+
+// lookup is an integration that answers ticket details. It needs a secret address, and records
+// the config and keys of its last call.
+type lookup struct {
+	id      string
+	answer  map[string]string
+	err     error
+	calls   int
+	gotCfg  integrations.Config
+	gotKeys []string
+}
+
+func (l *lookup) ID() string              { return l.id }
+func (l *lookup) Name() string            { return "Lookup " + l.id }
+func (*lookup) Pulls() integrations.Pulls { return integrations.PullsTickets }
+func (*lookup) Fields() []integrations.Field {
+	return []integrations.Field{{Key: "address", Label: "Address", Kind: integrations.Secret, Required: true}}
+}
+func (*lookup) Pull(context.Context, integrations.Config, time.Time, time.Time) []integrations.Source {
+	return nil
+}
+func (l *lookup) Details(_ context.Context, cfg integrations.Config, keys []string) (map[string]string, error) {
+	l.calls++
+	l.gotCfg, l.gotKeys = cfg, keys
+	return l.answer, l.err
+}
+
+// detailsRunner builds a runner over the lookups alone, with the board that can't answer details.
+func detailsRunner(t *testing.T, lookups ...*lookup) *integrations.Runner {
+	t.Helper()
+	keyring.MockInit()
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	clock := func() time.Time { return now }
+	all := []integrations.Integration{&board{}}
+	for _, l := range lookups {
+		all = append(all, l)
+	}
+	return integrations.NewRunner(db, service.New(db, clock), stream.NewHub(), loc, clock, secrets.Keychain{}, all...)
+}
+
+// turnOn saves the lookup's address and enables it.
+func turnOn(t *testing.T, r *integrations.Runner, id, address string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := r.Save(ctx, id, integrations.Update{Values: map[string]string{"address": address}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SetEnabled(ctx, id, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTicketDetailsNeedAnIntegrationThatIsOnAndReady(t *testing.T) {
+	ctx := context.Background()
+	l := &lookup{id: "lookup", answer: map[string]string{"ABC-1": "In review"}}
+	r := detailsRunner(t, l)
+
+	if _, err := r.TicketDetails(ctx, []string{"ABC-1"}); !errors.Is(err, integrations.ErrNoDetails) {
+		t.Errorf("not set up: err = %v", err)
+	}
+	if _, err := r.SetEnabled(ctx, "lookup", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.TicketDetails(ctx, []string{"ABC-1"}); !errors.Is(err, integrations.ErrNoDetails) {
+		t.Errorf("on but not ready: err = %v", err)
+	}
+	turnOn(t, r, "lookup", "http://lifelog.test/details")
+	if _, err := r.SetEnabled(ctx, "lookup", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.TicketDetails(ctx, []string{"ABC-1"}); !errors.Is(err, integrations.ErrNoDetails) {
+		t.Errorf("ready but off: err = %v", err)
+	}
+	if l.calls != 0 {
+		t.Errorf("Details called %d times for an integration that was off or not ready", l.calls)
+	}
+}
+
+func TestTicketDetailsAreNoneWhenNoIntegrationCanAnswer(t *testing.T) {
+	e := newEnv(t)
+	e.setUpBoard(t)
+	if _, err := e.runner.TicketDetails(context.Background(), []string{"ABC-1"}); !errors.Is(err, integrations.ErrNoDetails) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestTicketDetailsReachAnIntegrationThatIsOnWithItsSecrets(t *testing.T) {
+	l := &lookup{id: "lookup", answer: map[string]string{"ABC-1": "In review"}}
+	r := detailsRunner(t, l)
+	turnOn(t, r, "lookup", "http://lifelog.test/details")
+
+	got, err := r.TicketDetails(context.Background(), []string{"ABC-1", "ABC-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(map[string]string{"ABC-1": "In review"}, got); diff != "" {
+		t.Errorf("details (-want +got):\n%s", diff)
+	}
+	if l.calls != 1 || l.gotCfg.Values["address"] != "http://lifelog.test/details" {
+		t.Errorf("calls = %d, config = %+v", l.calls, l.gotCfg)
+	}
+	if diff := cmp.Diff([]string{"ABC-1", "ABC-2"}, l.gotKeys); diff != "" {
+		t.Errorf("keys (-want +got):\n%s", diff)
+	}
+}
+
+func TestTicketDetailsPassOnToTheNextIntegrationWhenOneHasNoAddressButFailOnAnyOtherError(t *testing.T) {
+	ctx := context.Background()
+	skip := &lookup{id: "first", err: integrations.ErrNoDetails}
+	next := &lookup{id: "second", answer: map[string]string{"ABC-1": "Done"}}
+	r := detailsRunner(t, skip, next)
+	turnOn(t, r, "first", "a")
+	turnOn(t, r, "second", "b")
+
+	got, err := r.TicketDetails(ctx, []string{"ABC-1"})
+	if err != nil || got["ABC-1"] != "Done" || skip.calls != 1 || next.calls != 1 {
+		t.Errorf("got %v, err %v, calls %d and %d", got, err, skip.calls, next.calls)
+	}
+
+	skip.err = errors.New("the details server is slow")
+	if _, err := r.TicketDetails(ctx, []string{"ABC-1"}); err == nil || errors.Is(err, integrations.ErrNoDetails) || next.calls != 1 {
+		t.Errorf("err = %v, second called %d times", err, next.calls)
+	}
+}

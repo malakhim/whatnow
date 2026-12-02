@@ -40,6 +40,8 @@ type Planner struct {
 	mu sync.Mutex
 	// fills keeps reflection writers to one per day.
 	fills *fills
+	// details looks up live ticket details. It is nil until SetTicketDetails sets it.
+	details func(ctx context.Context, keys []string) (map[string]string, error)
 }
 
 const maxTokens = 8192
@@ -264,5 +266,6 @@ func (p *Planner) Situation(ctx context.Context) (Situation, error) {
 	if err != nil {
 		return Situation{}, err
 	}
+	p.addTicketDetails(ctx, &st)
 	return Situation{Model: st.model, Config: st.cfg, Settings: st.settings, ModelErr: st.modelErr, Context: st.live()}, nil
 }

@@ -44,6 +44,7 @@ func (p *Planner) Replan(ctx context.Context, trigger domain.Trigger, reason str
 		return domain.Plan{}, fmt.Errorf("%w: %s is already wrapped", service.ErrConflict, st.day.Date)
 	}
 	defer p.hub.StartWork(stream.WorkReplan)()
+	p.addTicketDetails(ctx, &st)
 	plan := domain.Plan{DayID: st.day.ID, Trigger: trigger, Reason: reason}
 
 	reply, err := p.askPlan(ctx, st, trigger, reason)

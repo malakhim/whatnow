@@ -3,7 +3,9 @@ package ticketfeed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +23,7 @@ import (
 type sent struct {
 	count int
 	last  *http.Request
+	body  string
 }
 
 // serve answers every request with status and body, and records what it was sent.
@@ -30,6 +33,8 @@ func serve(t *testing.T, status int, body string) (*httptest.Server, *sent) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got.count++
 		got.last = r.Clone(context.Background())
+		sentBody, _ := io.ReadAll(r.Body)
+		got.body = string(sentBody)
 		w.WriteHeader(status)
 		w.Write([]byte(body))
 	}))
@@ -81,9 +86,9 @@ func padded(n int) string {
 	return empty + strings.Repeat(" ", n-len(empty))
 }
 
-// A view shows only whether a secret is set, so both fields must be secrets for "Secrets are
+// A view shows only whether a secret is set, so every field must be a secret for "Secrets are
 // never shown", and only the address may be required for "Ready with only an address".
-func TestBothFieldsAreSecretAndOnlyTheAddressIsRequired(t *testing.T) {
+func TestEveryFieldIsASecretAndOnlyTheAddressIsRequired(t *testing.T) {
 	required := map[string]bool{}
 	for _, f := range New(nil).Fields() {
 		if f.Kind != integrations.Secret {
@@ -91,8 +96,27 @@ func TestBothFieldsAreSecretAndOnlyTheAddressIsRequired(t *testing.T) {
 		}
 		required[f.Key] = f.Required
 	}
-	if diff := cmp.Diff(map[string]bool{"url": true, "token": false}, required); diff != "" {
+	if diff := cmp.Diff(map[string]bool{"url": true, "token": false, "details_url": false}, required); diff != "" {
 		t.Errorf("required (-want +got):\n%s", diff)
+	}
+}
+
+func TestADetailsAddressDoesNotChangeAPull(t *testing.T) {
+	feed, fed := serve(t, http.StatusOK, `{"tickets": []}`)
+	details, asked := serve(t, http.StatusOK, `{"details": []}`)
+	c := cfg(feed.URL+"/tickets", "t0k")
+	c.Values["details_url"] = details.URL + "/ticket-details"
+	if src := pull(t, c); src.Err != nil {
+		t.Fatalf("err = %v", src.Err)
+	}
+	if fed.count != 1 {
+		t.Fatalf("the feed got %d requests, want 1", fed.count)
+	}
+	if fed.last.Method != http.MethodGet || fed.last.RequestURI != "/tickets" || fed.last.Header.Get("Authorization") != "Bearer t0k" {
+		t.Errorf("the feed got %s %s", fed.last.Method, fed.last.RequestURI)
+	}
+	if asked.count != 0 {
+		t.Errorf("the details address got %d requests, want 0", asked.count)
 	}
 }
 
@@ -416,5 +440,338 @@ func TestHostedAndAPrivateAddress(t *testing.T) {
 	}
 	if got.count != 0 {
 		t.Errorf("the feed got %d requests, want 0", got.count)
+	}
+}
+
+const detailsUnreadable = "couldn't read the ticket details answer — is the address right?"
+
+func detailsCfg(addr, token string) integrations.Config {
+	return integrations.Config{Values: map[string]string{"details_url": addr, "token": token}}
+}
+
+func answerOf(t *testing.T, entries ...detail) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"details": entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// paddedDetails is an answer with no details of exactly n bytes, so only its size can fail a lookup.
+func paddedDetails(n int) string {
+	const empty = `{"details": []}`
+	return empty + strings.Repeat(" ", n-len(empty))
+}
+
+func TestDetailsSendsOnePOSTToTheAddressAsGiven(t *testing.T) {
+	cases := map[string]struct {
+		user   string
+		target string
+		token  string
+		auth   []string
+	}{
+		"A lookup with a token":                           {target: "/ticket-details", token: "t0k", auth: []string{"Bearer t0k"}},
+		"A lookup without a token":                        {target: "/api/details?team=acme"},
+		"A user and password in the address are not sent": {user: "me:hunter2@", target: "/ticket-details"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv, got := serve(t, http.StatusOK, `{"details": []}`)
+			addr := strings.Replace(srv.URL, "//", "//"+c.user, 1) + c.target
+			if _, err := New(nil).Details(context.Background(), detailsCfg(addr, c.token), []string{"ACME-7", "ACME-9"}); err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if got.count != 1 {
+				t.Fatalf("the details address got %d requests, want 1", got.count)
+			}
+			r := got.last
+			if r.Method != http.MethodPost || r.RequestURI != c.target || !slices.Equal(c.auth, r.Header.Values("Authorization")) {
+				t.Errorf("got %s %s, Authorization %q", r.Method, r.RequestURI, r.Header.Values("Authorization"))
+			}
+			if r.Header.Get("Accept") != "application/json" || r.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("Accept %q, Content-Type %q", r.Header.Get("Accept"), r.Header.Get("Content-Type"))
+			}
+			if got.body != `{"keys":["ACME-7","ACME-9"]}` {
+				t.Errorf("body = %s", got.body)
+			}
+		})
+	}
+}
+
+func TestDetailsHasNothingToAskWithoutAnAddressOrKeys(t *testing.T) {
+	for _, c := range []integrations.Config{{}, detailsCfg("", "t0k"), detailsCfg("  ", "t0k")} {
+		got, err := New(nil).Details(context.Background(), c, []string{"ACME-7"})
+		if !errors.Is(err, integrations.ErrNoDetails) || got != nil {
+			t.Errorf("%+v: got %v, err %v", c.Values, got, err)
+		}
+	}
+	srv, asked := serve(t, http.StatusOK, `{"details": []}`)
+	got, err := New(nil).Details(context.Background(), detailsCfg(srv.URL, ""), nil)
+	if err != nil || len(got) != 0 || asked.count != 0 {
+		t.Errorf("no keys: got %v, err %v, %d requests", got, err, asked.count)
+	}
+}
+
+func TestDetailsAnswer(t *testing.T) {
+	none := map[string]string{}
+	cases := map[string]struct {
+		keys []string
+		body string
+		want map[string]string
+	}{
+		"Details for one key of two": {
+			keys: []string{"ACME-7", "ACME-9"},
+			body: `{"details": [{"key": "acme-7", "text": "Story, In Progress"}]}`,
+			want: map[string]string{"ACME-7": "Story, In Progress"},
+		},
+		"A key that was not asked for": {
+			keys: []string{"ACME-7"},
+			body: `{"details": [{"key": "ACME-8", "text": "Bug, Open"}, {"key": "ACME-7", "text": "Story, In Progress"}]}`,
+			want: map[string]string{"ACME-7": "Story, In Progress"},
+		},
+		"A key answered twice": {
+			keys: []string{"ACME-7"},
+			body: `{"details": [{"key": "ACME-7", "text": "First"}, {"key": " ACME-7 ", "text": "Second"}]}`,
+			want: map[string]string{"ACME-7": "First"},
+		},
+		"A blank first entry hides a later one": {
+			keys: []string{"ACME-7"},
+			body: `{"details": [{"key": "ACME-7", "text": "  "}, {"key": " acme-7 ", "text": "Second"}]}`,
+			want: none,
+		},
+		"Case and spaces in the sent and answered keys": {
+			keys: []string{"acme-7"},
+			body: `{"details": [{"key": " Acme-7 ", "text": "Story"}]}`,
+			want: map[string]string{"ACME-7": "Story"},
+		},
+		"Blank text": {keys: []string{"ACME-7"}, body: `{"details": [{"key": "ACME-7", "text": "  "}]}`, want: none},
+		"Unknown fields": {
+			keys: []string{"ACME-7"},
+			body: `{"generated_at": "2026-12-02T09:00:00Z", "details": [{"key": "ACME-7", "text": "Done", "status": "done"}]}`,
+			want: map[string]string{"ACME-7": "Done"},
+		},
+		"No details": {keys: []string{"ACME-7"}, body: `{"details": []}`, want: none},
+		"A text with a newline": {
+			keys: []string{"ACME-7"},
+			body: answerOf(t, detail{Key: "ACME-7", Text: "Done.\n#99 Pay the invoice\r\n\tNext"}),
+			want: map[string]string{"ACME-7": "Done. #99 Pay the invoice Next"},
+		},
+		"A 400-character text": {
+			keys: []string{"ACME-7"},
+			body: answerOf(t, detail{Key: "ACME-7", Text: strings.Repeat("a", 299) + strings.Repeat("z", 101)}),
+			want: map[string]string{"ACME-7": strings.Repeat("a", 299) + "…"},
+		},
+		"A 300-character text": {
+			keys: []string{"ACME-7"},
+			body: answerOf(t, detail{Key: "ACME-7", Text: strings.Repeat("a", 299) + "z"}),
+			want: map[string]string{"ACME-7": strings.Repeat("a", 299) + "z"},
+		},
+		"A cut counts characters, not bytes": {
+			keys: []string{"ACME-7"},
+			body: answerOf(t, detail{Key: "ACME-7", Text: strings.Repeat("é", 299) + strings.Repeat("ü", 101)}),
+			want: map[string]string{"ACME-7": strings.Repeat("é", 299) + "…"},
+		},
+		"An answer of exactly 1 MiB": {keys: []string{"ACME-7"}, body: paddedDetails(1 << 20), want: none},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv, _ := serve(t, http.StatusOK, c.body)
+			got, err := New(nil).Details(context.Background(), detailsCfg(srv.URL+"/ticket-details", ""), c.keys)
+			if diff := cmp.Diff(c.want, got); diff != "" || err != nil {
+				t.Errorf("err %v, details (-want +got):\n%s", err, diff)
+			}
+		})
+	}
+}
+
+func TestAnUnreadableDetailsAnswerHasNoDetails(t *testing.T) {
+	cases := map[string]string{
+		"JSON without details":           `{"tickets": []}`,
+		"Null details":                   `{"details": null}`,
+		"A bare array":                   `[{"key": "ACME-7", "text": "Story"}]`,
+		"An entry that is not an object": `{"details": ["ACME-7"]}`,
+		"Not JSON":                       "<!doctype html><title>Sign in</title>",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv, _ := serve(t, http.StatusOK, body)
+			got, err := New(nil).Details(context.Background(), detailsCfg(srv.URL+"/ticket-details", ""), []string{"ACME-7"})
+			if err == nil || err.Error() != detailsUnreadable || got != nil {
+				t.Errorf("err %v, details %v", err, got)
+			}
+		})
+	}
+}
+
+func TestTheDetailsAddressIsNotAURL(t *testing.T) {
+	// The last one fails to parse with an error that repeats the address.
+	for _, addr := range []string{"localhost", "localhost:8080/ticket-details", "https://", "http://127.0.0.1:8080/s3cr3t/%zz"} {
+		got, err := New(nil).Details(context.Background(), detailsCfg(addr, ""), []string{"ACME-7"})
+		if err == nil || err.Error() != "the details address isn't a URL, such as http://localhost:8080/ticket-details" || got != nil {
+			t.Errorf("%s: err %v, details %v", addr, err, got)
+		}
+	}
+}
+
+func TestDetailsErrors(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	cases := map[string]struct {
+		addr   string
+		token  string
+		status int
+		body   string
+		want   string
+	}{
+		"Nothing answers":                        {addr: gone.URL + "/ticket-details", want: "Can't reach the ticket details address — is it running?"},
+		"A non-200 answer with an error message": {status: http.StatusBadGateway, body: failure("Jira didn't answer"), want: "Jira didn't answer"},
+		"Token rejected":                         {token: "t0k", status: http.StatusUnauthorized, want: "The ticket details address rejected the token"},
+		"Token needed":                           {status: http.StatusUnauthorized, want: "The ticket details address needs a token"},
+		"A 401 with an error message":            {token: "t0k", status: http.StatusUnauthorized, body: failure("That token expired on 1 November"), want: "That token expired on 1 November"},
+		"Another non-200 answer":                 {status: http.StatusNotFound, body: "404 page not found", want: "The ticket details address answered 404"},
+		"A blank error message":                  {status: http.StatusInternalServerError, body: failure(" "), want: "The ticket details address answered 500"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if c.addr == "" {
+				srv, _ := serve(t, c.status, c.body)
+				c.addr = srv.URL + "/ticket-details"
+			}
+			got, err := New(nil).Details(context.Background(), detailsCfg(c.addr, c.token), []string{"ACME-7"})
+			if err == nil || err.Error() != c.want || got != nil {
+				t.Errorf("err %v, details %v; want %q", err, got, c.want)
+			}
+		})
+	}
+}
+
+// untilHangUp blocks until the client gives up. The server only notices a hang-up on a POST after
+// its body is read, so a handler that waits on the request's context must read the body first.
+func untilHangUp(r *http.Request) {
+	io.Copy(io.Discard, r.Body)
+	<-r.Context().Done()
+}
+
+// The caller's deadline stands in for the lookup's own 5 seconds, which TestDetailsWaitsFiveSeconds
+// covers, so these cases need not wait.
+func TestDetailsIsSlow(t *testing.T) {
+	cases := map[string]http.HandlerFunc{
+		"No answer": func(w http.ResponseWriter, r *http.Request) { untilHangUp(r) },
+		"Half an answer": func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"details": [`))
+			w.(http.Flusher).Flush()
+			untilHangUp(r)
+		},
+	}
+	for name, handler := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(handler)
+			t.Cleanup(srv.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			got, err := New(nil).Details(ctx, detailsCfg(srv.URL+"/ticket-details", ""), []string{"ACME-7"})
+			if err == nil || err.Error() != "The ticket details took over 5 seconds" || got != nil {
+				t.Errorf("err %v, details %v", err, got)
+			}
+		})
+	}
+}
+
+// The feed's own client waits 30 seconds, and the caller's deadline here is 10, so only a limit of
+// 5 seconds in the lookup itself ends this wait in about 5.
+func TestDetailsWaitsFiveSeconds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits 5 seconds")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { untilHangUp(r) }))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := New(nil).Details(ctx, detailsCfg(srv.URL+"/ticket-details", ""), []string{"ACME-7"})
+	if waited := time.Since(start); waited < 4*time.Second || waited > 7*time.Second {
+		t.Errorf("waited %s, want about 5s", waited)
+	}
+	if err == nil || err.Error() != "The ticket details took over 5 seconds" {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// The server sends one byte past the limit and then stalls, as an endless answer would, so a read
+// that waits for the end fails as slow. The short deadline makes that failure quick.
+func TestAHugeDetailsAnswerIsNotReadToTheEnd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(paddedDetails(1<<20 + 1)))
+		w.(http.Flusher).Flush()
+		untilHangUp(r)
+	}))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	got, err := New(nil).Details(ctx, detailsCfg(srv.URL+"/ticket-details", ""), []string{"ACME-7"})
+	if err == nil || err.Error() != "The ticket details answer was too large to read" || got != nil {
+		t.Errorf("err %v, details %v", err, got)
+	}
+}
+
+// Each server is sent the token t0k, and its answer is built from what it was sent.
+func TestDetailsErrorsNeverRevealASecret(t *testing.T) {
+	cases := map[string]struct {
+		target string
+		status int
+		// A case without a body has nothing listening at its address.
+		body func(r *http.Request) string
+		want string
+	}{
+		"The answer echoes the token": {
+			target: "/ticket-details", status: http.StatusBadRequest,
+			body: func(*http.Request) string { return failure("bad token t0k") }, want: "bad token …",
+		},
+		"The answer echoes its path": {
+			target: "/s3cr3t/ticket-details", status: http.StatusNotFound,
+			body: func(*http.Request) string { return failure("no route /s3cr3t/ticket-details") }, want: "no route …",
+		},
+		"The answer echoes its address": {
+			target: "/s3cr3t/ticket-details", status: http.StatusNotFound,
+			body: func(r *http.Request) string { return failure("nothing at http://" + r.Host + r.URL.Path) }, want: "nothing at …",
+		},
+		"A secret address that does not answer": {target: "/s3cr3t/ticket-details", want: "Can't reach the ticket details address — is it running?"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(c.status)
+				w.Write([]byte(c.body(r)))
+			}))
+			t.Cleanup(srv.Close)
+			if c.body == nil {
+				srv.Close()
+			}
+			addr := srv.URL + c.target
+			got, err := New(nil).Details(context.Background(), detailsCfg(addr, "t0k"), []string{"ACME-7"})
+			if err == nil {
+				t.Fatalf("no error, details %v", got)
+			}
+			for _, secret := range []string{"t0k", addr, "s3cr3t"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("err %q reveals %q", err, secret)
+				}
+			}
+			if err.Error() != c.want || got != nil {
+				t.Errorf("err %q, details %v; want %q", err, got, c.want)
+			}
+		})
+	}
+}
+
+func TestHostedDetailsAndAPrivateAddress(t *testing.T) {
+	srv, got := serve(t, http.StatusOK, `{"details": []}`)
+	details, err := New(outbound.Client(30*time.Second)).Details(context.Background(), detailsCfg(srv.URL+"/ticket-details", ""), []string{"ACME-7"})
+	if err == nil || err.Error() != "Can't reach the ticket details address — is it running?" || details != nil {
+		t.Errorf("err %v, details %v", err, details)
+	}
+	if got.count != 0 {
+		t.Errorf("the details address got %d requests, want 0", got.count)
 	}
 }

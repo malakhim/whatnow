@@ -126,6 +126,7 @@ func Open(o Options) (*App, error) {
 		newClient:    o.NewClient,
 		Integrations: integrations.NewRunner(db, svc, hub, loc, o.Now, vault, pulls...),
 	}
+	plans.SetTicketDetails(a.Integrations.TicketDetails)
 
 	ctx, stop := context.WithCancel(context.Background())
 	a.stop = stop
