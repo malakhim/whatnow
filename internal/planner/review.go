@@ -104,6 +104,7 @@ func (p *Planner) review(ctx context.Context, day domain.Day) (Review, error) {
 	if err != nil {
 		return r, err
 	}
+	p.addTicketDetails(ctx, &st)
 	reply, err := p.askSuggestions(ctx, st, r)
 	if err != nil {
 		fallbackNote(err)

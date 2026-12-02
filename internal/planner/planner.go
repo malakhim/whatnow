@@ -135,10 +135,6 @@ func (p *Planner) gather(ctx context.Context, withModel bool) (state, error) {
 	}
 	st.facts = facts.Compute(facts.Input{Now: now, Loc: p.loc, EndOfDay: st.settings.EndOfDay, Tasks: tasks,
 		Blockers: blockers, Events: events, PushCounts: pushes, Musts: musts})
-	// st.model is set only when withModel is true, so a move by hand or today's list never waits.
-	if st.model != nil && p.details != nil {
-		p.addTicketDetails(ctx, &st.facts)
-	}
 	return st, nil
 }
 
@@ -270,5 +266,6 @@ func (p *Planner) Situation(ctx context.Context) (Situation, error) {
 	if err != nil {
 		return Situation{}, err
 	}
+	p.addTicketDetails(ctx, &st)
 	return Situation{Model: st.model, Config: st.cfg, Settings: st.settings, ModelErr: st.modelErr, Context: st.live()}, nil
 }

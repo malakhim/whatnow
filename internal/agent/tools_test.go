@@ -1,10 +1,13 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -337,9 +340,15 @@ func TestTicketDetailsReportsAFailedLookup(t *testing.T) {
 	f := newFixture(t)
 	sentence := "Can't reach the ticket details address — is it running?"
 	f.planner.SetTicketDetails(func(context.Context, []string) (map[string]string, error) { return nil, errors.New(sentence) })
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	got, chip := askDetails(t, f, []string{"ACME-7"})
 	if !got.IsError || got.Content != sentence || chip.Error != sentence {
 		t.Errorf("result = %+v, chip = %+v, want %q", got, chip, sentence)
+	}
+	if !strings.Contains(logged.String(), "ticket details: "+sentence) {
+		t.Errorf("log: %s", &logged)
 	}
 }

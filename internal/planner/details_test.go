@@ -14,6 +14,7 @@ import (
 
 	"github.com/jameynakama/whatnow/internal/domain"
 	"github.com/jameynakama/whatnow/internal/integrations"
+	"github.com/jameynakama/whatnow/internal/planner"
 	"github.com/jameynakama/whatnow/internal/service"
 )
 
@@ -196,6 +197,30 @@ func TestDetailsAreNotAskedForWithoutAnAIProvider(t *testing.T) {
 	}
 }
 
+func TestDetailsAreNotAskedForWhenNoModelCallFollows(t *testing.T) {
+	f := newFixture(t)
+	a := f.task(t, service.TaskFields{Title: "a", Refs: refs("ACME-7")})
+	l := f.lookup(map[string]string{"ACME-7": "x"}, nil)
+	ctx := context.Background()
+
+	if _, err := f.planner.WhatNow(ctx, a.ID); !errors.Is(err, planner.ErrNothingToDo) {
+		t.Errorf("what now with only the passed task: err = %v, want ErrNothingToDo", err)
+	}
+	if _, err := f.planner.Replan(ctx, domain.TriggerEdit, "x"); !errors.Is(err, planner.ErrNoDay) {
+		t.Errorf("replan before the day starts: err = %v, want ErrNoDay", err)
+	}
+	day := f.start(t, 3, "")
+	if _, err := f.svc.WrapDay(ctx, day.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.planner.Replan(ctx, domain.TriggerEdit, "x"); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("replan of a wrapped day: err = %v, want ErrConflict", err)
+	}
+	if len(l.calls) != 0 {
+		t.Errorf("lookups = %v, want none", l.calls)
+	}
+}
+
 func TestDetailsAreNotAskedForWithoutALookup(t *testing.T) {
 	f := newFixture(t)
 	a := f.task(t, service.TaskFields{Title: "a", Refs: refs("ACME-7")})
@@ -225,6 +250,27 @@ func TestDetailsTicketDetailsPassesTheKeysToTheLookup(t *testing.T) {
 	}
 	if diff := cmp.Diff([][]string{{"ACME-9", "NOPE-1"}}, l.calls); diff != "" {
 		t.Errorf("calls (-want +got):\n%s", diff)
+	}
+}
+
+func TestDetailsTicketDetailsLogsAFailedLookupButNotNoDetails(t *testing.T) {
+	f := newFixture(t)
+	logged := captureLog(t)
+
+	f.lookup(nil, fmt.Errorf("wrapped: %w", integrations.ErrNoDetails))
+	if _, err := f.planner.TicketDetails(context.Background(), []string{"ACME-7"}); !errors.Is(err, integrations.ErrNoDetails) {
+		t.Errorf("err = %v", err)
+	}
+	if logged.Len() != 0 {
+		t.Errorf("log: %s", logged)
+	}
+
+	f.lookup(nil, errors.New(unreachable))
+	if _, err := f.planner.TicketDetails(context.Background(), []string{"ACME-7"}); err == nil || err.Error() != unreachable {
+		t.Errorf("err = %v", err)
+	}
+	if !strings.Contains(logged.String(), "ticket details: "+unreachable) {
+		t.Errorf("log: %s", logged)
 	}
 }
 

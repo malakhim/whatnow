@@ -13,19 +13,24 @@ import (
 // maxTicketKeys caps one lookup, as every ticket integration caps a pull.
 const maxTicketKeys = 50
 
-// SetTicketDetails sets the lookup that gather asks for live ticket details before a model call.
-// Call it before the planner is used. With none set, no details are asked for.
+// SetTicketDetails sets the lookup that asks for live ticket details before a model call. Call it
+// before the planner is used. With none set, no details are asked for.
 func (p *Planner) SetTicketDetails(fn func(ctx context.Context, keys []string) (map[string]string, error)) {
 	p.details = fn
 }
 
 // TicketDetails looks up details for keys through the lookup. It returns integrations.ErrNoDetails
-// when no lookup is set. The result's keys are trimmed and upper-cased.
+// when no lookup is set. The result's keys are trimmed and upper-cased. It logs any other failure,
+// so a caller outside the planner, such as the chat tool, needn't.
 func (p *Planner) TicketDetails(ctx context.Context, keys []string) (map[string]string, error) {
 	if p.details == nil {
 		return nil, integrations.ErrNoDetails
 	}
-	return p.details(ctx, keys)
+	details, err := p.details(ctx, keys)
+	if err != nil && !errors.Is(err, integrations.ErrNoDetails) {
+		log.Printf("ticket details: %v", err)
+	}
+	return details, err
 }
 
 // foldKey is the form in which a lookup's result names a key.
@@ -54,18 +59,24 @@ func ticketKeys(tasks []facts.TaskFacts) []string {
 }
 
 // addTicketDetails asks for the details of the eligible tasks' refs and puts them in the facts. A
-// failed lookup is logged and flagged in the facts, and the model call goes on without details.
-func (p *Planner) addTicketDetails(ctx context.Context, f *facts.Facts) {
+// failed lookup is flagged in the facts and the model call goes on without details. TicketDetails
+// logs the failure. Call it only once a model call is certain to follow: it does nothing when no
+// client was built, but it can't know whether the caller returns early. A move by hand and today's
+// list never call it.
+func (p *Planner) addTicketDetails(ctx context.Context, st *state) {
+	if st.model == nil || p.details == nil {
+		return
+	}
+	f := &st.facts
 	keys := ticketKeys(f.Tasks)
 	if len(keys) == 0 {
 		return
 	}
-	details, err := p.details(ctx, keys)
+	details, err := p.TicketDetails(ctx, keys)
 	if errors.Is(err, integrations.ErrNoDetails) {
 		return
 	}
 	if err != nil {
-		log.Printf("ticket details: %v", err)
 		f.TicketsUnavailable = true
 		return
 	}

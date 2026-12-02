@@ -42,6 +42,7 @@ func (p *Planner) WhatNow(ctx context.Context, exclude int64) (Pick, error) {
 		return Pick{}, ErrNothingToDo
 	}
 
+	p.addTicketDetails(ctx, &st)
 	pick, err := p.askPick(ctx, st, exclude)
 	if err != nil {
 		return Pick{TaskID: first, Reason: fallbackNote(err), Fallback: true}, nil
