@@ -2,6 +2,9 @@ package app_test
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -215,6 +218,44 @@ func TestOpenOffersTheTicketFeedLocalAndHosted(t *testing.T) {
 		} else if v.Pushable {
 			t.Errorf("%s app's ticketfeed is pushable", mode)
 		}
+	}
+}
+
+func TestOpenGivesThePlannerTheTicketFeedsDetails(t *testing.T) {
+	keyring.MockInit()
+	requests := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests <- r.Method + " " + r.URL.Path + " " + string(body)
+		io.WriteString(w, `{"details": [{"key": "acme-7", "text": "Story, In Progress"}]}`)
+	}))
+	defer srv.Close()
+	a := open(t, filepath.Join(t.TempDir(), "test.db"))
+	ctx := context.Background()
+
+	if _, err := a.Integrations.Save(ctx, "ticketfeed", integrations.Update{Values: map[string]string{
+		"url":         srv.URL + "/tickets",
+		"details_url": srv.URL + "/ticket-details",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Integrations.SetEnabled(ctx, "ticketfeed", true); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := a.Planner.TicketDetails(ctx, []string{"ACME-7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["ACME-7"] != "Story, In Progress" {
+		t.Errorf("details = %v, want the text for ACME-7", got)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("the details address got %d requests, want 1", len(requests))
+	}
+	want := `POST /ticket-details {"keys":["ACME-7"]}`
+	if req := <-requests; req != want {
+		t.Errorf("request = %q, want %q", req, want)
 	}
 }
 

@@ -32,6 +32,11 @@ For a feel of a whole day, from the morning brain dump to the wrap-up, read [dem
   review, and from a Ticket feed: any program that answers a `GET` with
   [whatnow's ticket JSON](docs/superpowers/specs/2026-11-09-whatnow-ticket-feed-design.md#the-contract).
   Save the feed's *Address*, and a *Token* if it needs one, which whatnow sends as a Bearer token.
+  The feed can also give the AI live ticket details. Save an optional *Details address*, and
+  whatnow sends it a `POST` with `{"keys": [...]}`, the ref labels of your tasks, with the same
+  *Token*. The address answers `{"details": [{"key", "text"}]}`. whatnow asks before each plan,
+  pick, review, and chat reply, and sends the details to your AI provider. Turning the Ticket feed
+  off also stops the details.
   Pulls happen only when you ask, from the morning brain dump or from settings. When hosted
   whatnow can't reach your Jira, because it's behind a VPN or on an intranet, set Jira to *From my
   computer* and run `whatnow jira setup` once on a Mac that can reach it (install with
