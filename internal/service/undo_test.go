@@ -243,3 +243,84 @@ func TestUndoRefusesWhenAnOlderBatchWroteLater(t *testing.T) {
 		t.Errorf("title = %q, want the newer edit kept", got.Title)
 	}
 }
+
+func TestUndoneTicketRefreshStaysUndone(t *testing.T) {
+	svc, clock := newService(t)
+	ctx := context.Background()
+	task := ticketTask(t, svc, "Fix FLEX1-666 login", "Ask Sam")
+	before := getTask(t, svc, task.ID)
+	ticket := service.TicketText{TaskID: task.ID, Title: "Login fails on Safari", Notes: "Story · To Do"}
+	clock.advance(time.Hour)
+	batch := refreshTickets(t, svc, ticket)
+	if got := getTask(t, svc, task.ID); got.Title != "Login fails on Safari" || got.Notes != "Ask Sam\n\nStory · To Do" {
+		t.Fatalf("refresh wrote %q, %q", got.Title, got.Notes)
+	}
+
+	if err := svc.Undo(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	if diff := cmp.Diff(before, getTask(t, svc, task.ID)); diff != "" {
+		t.Errorf("task not restored (-before +after undo):\n%s", diff)
+	}
+	want := &service.TicketRecord{Title: "Login fails on Safari", Notes: "Story · To Do"}
+	if diff := cmp.Diff(want, recordOf(t, svc, task.ID)); diff != "" {
+		t.Errorf("undo changed the record (-want +got):\n%s", diff)
+	}
+	clock.advance(24 * time.Hour)
+	if next := refreshTickets(t, svc, ticket); next != 0 {
+		t.Errorf("next morning's refresh opened batch %d, want 0", next)
+	}
+	if diff := cmp.Diff(before, getTask(t, svc, task.ID)); diff != "" {
+		t.Errorf("next morning's refresh redid the undone change (-before +after):\n%s", diff)
+	}
+}
+
+func TestUndoneTicketRefreshOfEmptyNotesFillsThemAgain(t *testing.T) {
+	svc, clock := newService(t)
+	ctx := context.Background()
+	task := ticketTask(t, svc, "Fix the login", "")
+	ticket := service.TicketText{TaskID: task.ID, Title: "Fix the login", Notes: "Story · To Do"}
+	batch := refreshTickets(t, svc, ticket)
+	if got := getTask(t, svc, task.ID); got.Notes != "Story · To Do" {
+		t.Fatalf("refresh wrote notes %q", got.Notes)
+	}
+	if err := svc.Undo(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	if got := getTask(t, svc, task.ID); got.Notes != "" {
+		t.Fatalf("undo left notes %q", got.Notes)
+	}
+
+	clock.advance(24 * time.Hour)
+	next := refreshTickets(t, svc, ticket)
+
+	if next == 0 {
+		t.Error("next morning's refresh opened no batch, want it to fill the empty notes")
+	}
+	if got := getTask(t, svc, task.ID); got.Notes != "Story · To Do" {
+		t.Errorf("notes = %q, want the ticket's notes again", got.Notes)
+	}
+}
+
+func TestUndoRestoresEveryTaskOfARefreshBatch(t *testing.T) {
+	svc, _ := newService(t)
+	ctx := context.Background()
+	a, b := ticketTask(t, svc, "Fix the login", "Ask Sam"), ticketTask(t, svc, "Fix FLEX1-666 cart", "")
+	batch := refreshTickets(t, svc,
+		service.TicketText{TaskID: a.ID, Title: "Fix the login", Notes: "Story · To Do"},
+		service.TicketText{TaskID: b.ID, Title: "Fix the cart", Notes: "Story · To Do"})
+
+	if err := svc.Undo(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, before := range []domain.Task{a, b} {
+		if diff := cmp.Diff(before, getTask(t, svc, before.ID)); diff != "" {
+			t.Errorf("task %d not restored (-before +after undo):\n%s", before.ID, diff)
+		}
+		if recordOf(t, svc, before.ID) == nil {
+			t.Errorf("undo removed the record of task %d", before.ID)
+		}
+	}
+}
