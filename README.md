@@ -95,6 +95,23 @@ cd whatnow
 just install   # builds the web UI and puts whatnow in your GOBIN
 ```
 
+To pick up new changes, stop the running server, rebuild, and start it again:
+
+```sh
+git pull
+just install
+whatnow serve
+```
+
+If `whatnow serve` says `address already in use`, an older server still holds the port.
+`lsof -nP -iTCP:7777 -sTCP:LISTEN` shows which process. If a launchd agent keeps it running, killing it
+only brings the old binary back, so restart the agent after `just install` instead:
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/<your agent's label>"
+```
+For example, the current model is com.bryan.wu.whatnow
+
 ## Models
 
 whatnow works with Anthropic (the default) or any OpenAI-compatible API, such as OpenAI,
