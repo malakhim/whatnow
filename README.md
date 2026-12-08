@@ -42,7 +42,8 @@ For a feel of a whole day, from the morning brain dump to the wrap-up, read [dem
   When you start the day, whatnow also asks the Ticket feed for every ticket it lists and updates
   each open task that holds exactly one listed key and that no other open task holds. It leaves a
   title or notes you changed alone, and adds the ticket text after notes it hasn't written. If the
-  feed can't answer, the day still starts and the plan still runs.
+  feed can't answer, the day still starts and the plan still runs. The web app shows a toast with
+  Undo after a refresh that changed tasks, and a change you undo stays undone.
   Other pulls happen only when you ask, from the morning brain dump or from settings. When hosted
   whatnow can't reach your Jira, because it's behind a VPN or on an intranet, set Jira to *From my
   computer* and run `whatnow jira setup` once on a Mac that can reach it (install with
