@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -381,6 +382,75 @@ func (r *Runner) TicketDetails(ctx context.Context, keys []string) (map[string]s
 	return nil, ErrNoDetails
 }
 
+// RefreshTickets brings the title and notes of open tasks up to date with the tickets of every
+// integration that is on and can refresh. Tickets are matched to tasks by key as onList.hides
+// matches them. A task refreshes only when exactly one listed key is among its refs and no other
+// open task holds that key, since otherwise the ticket that names it is a guess. The changes go in
+// one batch by the user, announced as the tickets' own. When any integration fails, nothing changes
+// and its error comes back as a pull would show it.
+func (r *Runner) RefreshTickets(ctx context.Context) error {
+	listed := map[string]Ticket{}
+	for _, in := range r.all {
+		refresher, ok := in.(Refresher)
+		if !ok {
+			continue
+		}
+		v, err := r.view(ctx, in)
+		if err != nil {
+			return err
+		}
+		if !v.On() {
+			continue
+		}
+		s, err := load(ctx, r.db, in.ID())
+		if err != nil {
+			return err
+		}
+		cfg, err := r.config(ctx, in, s)
+		if err != nil {
+			return err
+		}
+		tickets, err := refresher.Refresh(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		for _, tk := range tickets {
+			key := strings.ToUpper(strings.TrimSpace(tk.Key))
+			if _, repeat := listed[key]; !repeat {
+				listed[key] = tk
+			}
+		}
+	}
+	if len(listed) == 0 {
+		return nil
+	}
+
+	tasks, err := r.svc.ListTasks(ctx)
+	if err != nil {
+		return err
+	}
+	keys := slices.Collect(maps.Keys(listed))
+	match := service.NewTicketMatch(tasks, keys)
+	var texts []service.TicketText
+	for _, t := range tasks {
+		key, ok := match.Key(t.ID)
+		if !ok {
+			continue
+		}
+		tk := listed[key]
+		texts = append(texts, service.TicketText{TaskID: t.ID, Key: key, Title: tk.Title, Notes: tk.Notes})
+	}
+	if len(texts) == 0 {
+		return nil
+	}
+
+	batch, err := r.svc.RefreshTickets(ctx, keys, texts)
+	if err != nil || batch == 0 {
+		return err
+	}
+	return r.publishFrom(ctx, batch, stream.SourceTickets)
+}
+
 // PullResult is what a pull brought in, by source, with each event's ID in whatnow. A source that
 // failed has Error and no events.
 type PullResult struct {
@@ -657,7 +727,13 @@ func (r *Runner) Add(ctx context.Context, id string, tickets []Ticket) (int64, [
 				return 0, nil, err
 			}
 		}
-		t, err := r.svc.CreateTask(ctx, batch, service.TaskFields{
+		// A refresh treats what the feed itself sent as its own text, so a ticked ticket needs a
+		// record of the copy. Another integration's copy isn't the feed's text.
+		create := r.svc.CreateTask
+		if _, refreshes := in.(Refresher); refreshes {
+			create = r.svc.CreateTicketTask
+		}
+		t, err := create(ctx, batch, service.TaskFields{
 			Title: tk.Title, Notes: tk.Notes, Refs: []domain.Ref{{Label: key, URL: tk.URL}},
 		})
 		if err != nil {
@@ -672,10 +748,14 @@ func (r *Runner) Add(ctx context.Context, id string, tickets []Ticket) (int64, [
 }
 
 func (r *Runner) publish(ctx context.Context, batch int64) error {
+	return r.publishFrom(ctx, batch, stream.SourceUser)
+}
+
+func (r *Runner) publishFrom(ctx context.Context, batch int64, source stream.Source) error {
 	acts, err := r.svc.BatchActivity(ctx, batch)
 	if err != nil {
 		return err
 	}
-	r.hub.PublishBatch(batch, stream.SourceUser, acts)
+	r.hub.PublishBatch(batch, source, acts)
 	return nil
 }

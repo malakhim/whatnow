@@ -1,4 +1,5 @@
 import { test as base, expect, type APIRequestContext, type APIResponse } from '@playwright/test';
+import { setClock } from './clock';
 
 /** The fake model's fixed text, from internal/llm/fake. */
 export const fake = {
@@ -28,10 +29,11 @@ export async function startDay(request: APIRequestContext, dump: string): Promis
 	await ok(request.post('/api/v1/today/start', { data: { pace: 3, mood_note: '', triage: [], dump } }));
 }
 
-/** Every test starts from a wiped install, as after Settings' delete everything. */
+/** Every test starts from a wiped install, as after Settings' delete everything, at the real time. */
 export const test = base.extend<{ fresh: void }>({
 	fresh: [
 		async ({ request }, use) => {
+			setClock(new Date());
 			// The API refuses writes that aren't JSON, so a page on another site can't post forms to it.
 			await ok(request.delete('/api/v1/data', { headers: { 'Content-Type': 'application/json' } }));
 			await use();

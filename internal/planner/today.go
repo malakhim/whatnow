@@ -49,7 +49,9 @@ func (p *Planner) Today(ctx context.Context) (Today, error) {
 // wrapped up, it closes that day with the triage from the morning's reconcile; with no such day,
 // the triage is ignored. If today started but its first plan was never saved (the request was
 // cancelled, say), starting again makes that plan and keeps the pace already chosen. A day that
-// has a plan can't start again.
+// has a plan can't start again. When StartDay starts the day, it refreshes the tickets' tasks once
+// the day exists and before its first plan. A start that resumes a day refreshes nothing. Starts
+// and replans take turns: one that arrives while a start refreshes waits for the start's plan.
 func (p *Planner) StartDay(ctx context.Context, pace domain.Pace, moodNote string, triage []Triage) (domain.Day, domain.Plan, error) {
 	last, err := p.unwrapped(ctx)
 	if err != nil {
@@ -60,19 +62,26 @@ func (p *Planner) StartDay(ctx context.Context, pace domain.Pace, moodNote strin
 			return domain.Day{}, domain.Plan{}, err
 		}
 	}
+	p.lock()
+	defer p.mu.Unlock()
 	day, err := p.svc.StartDay(ctx, p.Date(), pace, moodNote)
+	resumed := false
 	if started := err; errors.Is(started, service.ErrConflict) {
 		if day, err = p.svc.GetDay(ctx, p.Date()); err == nil {
 			if _, err = p.svc.LatestPlan(ctx, day.ID); err == nil {
 				err = started
 			} else if errors.Is(err, service.ErrNotFound) {
-				err = nil
+				err, resumed = nil, true
 			}
 		}
 	}
 	if err != nil {
 		return domain.Day{}, domain.Plan{}, err
 	}
-	plan, err := p.Replan(ctx, domain.TriggerMorning, "")
+	// The attempt that started the day may have sent its request already, and a day gets one.
+	if !resumed {
+		p.refreshTickets(ctx)
+	}
+	plan, err := p.replan(ctx, domain.TriggerMorning, "")
 	return day, plan, err
 }

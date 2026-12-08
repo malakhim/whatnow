@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type Source } from './api';
-import { cleanupText, Toasts } from './toasts.svelte';
+import { cleanupText, Toasts, ticketsText } from './toasts.svelte';
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -131,6 +131,26 @@ describe('Toasts', () => {
 		t.hidden(false);
 		vi.advanceTimersByTime(25_000);
 		expect(t.items.length).toBe(0);
+	});
+});
+
+describe('ticketsText', () => {
+	const act = (action: string, entity_id: number) => ({ action, entity: 'task', entity_id, before: null, after: null });
+
+	it('Should toast a ticket feed refresh with how many tasks it updated, and Undo', () => {
+		const t = new Toasts();
+		t.applied({ batch_id: 7, source: 'tickets', activity: [act('update', 12), act('update', 14)] });
+		expect(t.items).toMatchObject([{ text: 'Ticket feed updated 2 tasks', batch: 7 }]);
+	});
+
+	it('Should say 1 task for one task', () => {
+		const t = new Toasts();
+		t.applied({ batch_id: 7, source: 'tickets', activity: [act('update', 12)] });
+		expect(t.items).toMatchObject([{ text: 'Ticket feed updated 1 task', batch: 7 }]);
+	});
+
+	it('Should count a task once when its title and notes both changed', () => {
+		expect(ticketsText([act('update', 12), act('update', 12), act('update', 14)])).toBe('Ticket feed updated 2 tasks');
 	});
 });
 

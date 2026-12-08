@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jameynakama/whatnow/internal/domain"
+	"github.com/jameynakama/whatnow/internal/facts"
 	"github.com/jameynakama/whatnow/internal/integrations"
 	js "github.com/jameynakama/whatnow/internal/jsonschema"
 	"github.com/jameynakama/whatnow/internal/llm"
@@ -64,7 +66,7 @@ var tools = []tool{
 	{"list_tasks", "List tasks with one status, including ones the context leaves out: done, dropped, and put off until later.",
 		js.Object(js.Prop("status", js.Enum("Which tasks to list.", "open", "done", "dropped"))), listTasks},
 	{"create_task", "Add a task. It waits in the unplanned tray until the next replan.", js.Object(taskProps...), createTask},
-	{"update_task", "Change some of a task's fields. To put a task off, use push_task instead.",
+	{"update_task", "Change some of a task's fields. A notes change replaces the whole notes. To put a task off, use push_task instead.",
 		js.Object(js.Prop("task_id", taskID),
 			js.Prop("changes", changes("title", "notes", "size", "energy", "feeling", "due_on", "not_before"))), updateTask},
 	{"complete_task", "Mark a task done.", js.Object(js.Prop("task_id", taskID)), statusTool(domain.StatusDone, "Done")},
@@ -137,6 +139,7 @@ type brief struct {
 	Title     string         `json:"title"`
 	Status    domain.Status  `json:"status"`
 	Notes     string         `json:"notes,omitempty"`
+	NotesCut  bool           `json:"notes_cut,omitempty"`
 	Size      *domain.Size   `json:"size,omitempty"`
 	Energy    *domain.Energy `json:"energy,omitempty"`
 	Feeling   string         `json:"feeling,omitempty"`
@@ -145,7 +148,8 @@ type brief struct {
 }
 
 func briefOf(t domain.Task) brief {
-	return brief{ID: t.ID, Title: t.Title, Status: t.Status, Notes: t.Notes, Size: t.Size, Energy: t.Energy,
+	notes, cut := facts.CutNotes(t.Notes)
+	return brief{ID: t.ID, Title: t.Title, Status: t.Status, Notes: notes, NotesCut: cut, Size: t.Size, Energy: t.Energy,
 		Feeling: t.Feeling, DueOn: t.DueOn, NotBefore: t.NotBefore}
 }
 
@@ -248,6 +252,11 @@ func updateTask(ctx context.Context, t *turn, input json.RawMessage) (string, an
 		default:
 			return "", nil, fmt.Errorf("%w: a task has no field %q", service.ErrInvalid, c.Field)
 		}
+	}
+	if f.Notes != task.Notes && facts.HoldsCutNotes(task.Notes, f.Notes) {
+		return "", nil, fmt.Errorf("%w: task #%d's notes were cut when you read them, so the text you set holds only their start. "+
+			"A notes change replaces the whole notes. Set the notes to the text you mean them to be, or leave them alone",
+			service.ErrInvalid, task.ID)
 	}
 	batch, err := t.batch(ctx)
 	if err != nil {
@@ -598,11 +607,58 @@ func undoLast(ctx context.Context, t *turn, _ json.RawMessage) (string, any, err
 	if err != nil {
 		return "", nil, err
 	}
+	shown, err := cutSnapshots(acts)
+	if err != nil {
+		return "", nil, err
+	}
 	if err := a.svc.Undo(ctx, batch); err != nil {
 		return "", nil, err
 	}
 	a.hub.PublishUndone(batch)
 	return "Undid the last change", struct {
 		Undone []domain.Activity `json:"undone"`
-	}{acts}, nil
+	}{shown}, nil
+}
+
+// cutSnapshots returns acts as the model reads them: a task snapshot whose notes run over the
+// limit gets them cut, as briefOf cuts them, and a notes_cut mark. The stored activity stays whole,
+// because an undo restores a task from it.
+func cutSnapshots(acts []domain.Activity) ([]domain.Activity, error) {
+	out := slices.Clone(acts)
+	for i, a := range out {
+		if a.Entity != "task" {
+			continue
+		}
+		var err error
+		if out[i].Before, err = cutTaskSnapshot(a.Before); err != nil {
+			return nil, err
+		}
+		if out[i].After, err = cutTaskSnapshot(a.After); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// cutTaskSnapshot cuts the notes of one task snapshot. It returns a null or unreadable snapshot as
+// it is, and so a snapshot whose notes fit.
+func cutTaskSnapshot(snapshot json.RawMessage) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(snapshot, &fields) != nil || fields == nil {
+		return snapshot, nil
+	}
+	var notes string
+	if json.Unmarshal(fields["notes"], &notes) != nil {
+		return snapshot, nil
+	}
+	cut, ok := facts.CutNotes(notes)
+	if !ok {
+		return snapshot, nil
+	}
+	var err error
+	if fields["notes"], err = json.Marshal(cut); err != nil {
+		return nil, err
+	}
+	fields["notes_cut"] = json.RawMessage("true")
+	return json.Marshal(fields)
 }

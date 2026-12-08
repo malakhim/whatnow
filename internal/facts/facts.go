@@ -6,7 +6,10 @@ package facts
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jameynakama/whatnow/internal/domain"
 )
@@ -47,6 +50,8 @@ type TaskFacts struct {
 	// Tickets are the details of the task's refs, one line per distinct label that has details.
 	// Compute leaves them empty: the caller fills them after a lookup.
 	Tickets []TicketLine
+	// Notes are the task's notes as stored. The prompt cuts them with CutNotes.
+	Notes string
 }
 
 type Facts struct {
@@ -72,6 +77,54 @@ func (f Facts) Task(id int64) (TaskFacts, bool) {
 		}
 	}
 	return TaskFacts{}, false
+}
+
+// MaxNotesRunes is the longest a task's notes can be before the model sees them cut.
+const MaxNotesRunes = 4000
+
+// CutNotes returns a task's notes as the model reads them, and whether it cut them. Notes over
+// MaxNotesRunes characters keep their first MaxNotesRunes-1 and gain "…", so the result never
+// runs over the limit. It counts characters, not bytes.
+func CutNotes(s string) (string, bool) {
+	if utf8.RuneCountInString(s) <= MaxNotesRunes {
+		return s, false
+	}
+	return string([]rune(s)[:MaxNotesRunes-1]) + "…", true
+}
+
+// NoteLines returns a task's notes as the AI context shows them: cut, then split into lines with
+// trailing whitespace trimmed and blank lines dropped. Notes that hold only whitespace give none,
+// however long they are.
+func NoteLines(notes string) []string {
+	if strings.TrimSpace(notes) == "" {
+		return nil
+	}
+	notes, _ = CutNotes(notes)
+	return splitNotes(notes, func(l string) string { return strings.TrimRightFunc(l, unicode.IsSpace) })
+}
+
+// HoldsCutNotes reports whether value holds the cut of stored, the text the model read in place of
+// notes over the limit. It ignores the changes the AI context makes to the cut (trimmed lines,
+// dropped blank lines, indentation), because the model may copy it from there.
+func HoldsCutNotes(stored, value string) bool {
+	cut, ok := CutNotes(stored)
+	return ok && strings.Contains(flattenNotes(value), flattenNotes(cut))
+}
+
+func flattenNotes(s string) string {
+	return strings.Join(splitNotes(s, strings.TrimSpace), "\n")
+}
+
+// splitNotes splits notes into their non-blank lines, each passed through trim first. A lone
+// carriage return splits too, so a note can't use one to start a line at the left edge.
+func splitNotes(notes string, trim func(string) string) []string {
+	var lines []string
+	for _, l := range strings.FieldsFunc(notes, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if l = trim(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	return lines
 }
 
 // PointEventLength is how long an event without an end is taken to last.
@@ -137,7 +190,7 @@ func Compute(in Input) Facts {
 		if !Eligible(t, f.Today) {
 			continue
 		}
-		tf := TaskFacts{Task: t, BlockedBy: waitsOn[t.ID]}
+		tf := TaskFacts{Task: t, BlockedBy: waitsOn[t.ID], Notes: t.Notes}
 		if t.DueOn != nil {
 			tf.Annotations = append(tf.Annotations, due(*t.DueOn, f.Today))
 		}

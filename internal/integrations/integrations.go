@@ -33,6 +33,14 @@ type Detailer interface {
 	Details(ctx context.Context, cfg Config, keys []string) (map[string]string, error)
 }
 
+// Refresher is an integration that can list every ticket it holds, so a refresh can bring the title
+// and notes of open tasks up to date. Refresh checks the tickets and keeps the first for each key,
+// but unlike a pull it doesn't cut the list at the pick list's cap, since a task whose ticket sits
+// past the cap should refresh too. Its errors follow a pull's.
+type Refresher interface {
+	Refresh(ctx context.Context, cfg Config) ([]Ticket, error)
+}
+
 // Pulls is what an integration brings in.
 type Pulls string
 

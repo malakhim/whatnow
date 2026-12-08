@@ -129,12 +129,13 @@ export class Toasts {
 	}
 
 	/**
-	 * Only cleanup's batches get a toast from the stream. A user write gets its toast from its own
-	 * response, a chat batch's undo is on its reply, and triage belongs to the morning and wrap-up
-	 * flows.
+	 * Only cleanup's and the ticket feed refresh's batches get a toast from the stream. A user write
+	 * gets its toast from its own response, a chat batch's undo is on its reply, and triage belongs
+	 * to the morning and wrap-up flows.
 	 */
 	applied(b: BatchApplied): void {
 		if (b.source === 'cleanup') this.show(cleanupText(b.activity), b.batch_id);
+		else if (b.source === 'tickets') this.show(ticketsText(b.activity), b.batch_id);
 	}
 
 	undone(batch: number): void {
@@ -162,6 +163,12 @@ export function cleanupText(activity: BatchApplied['activity']): string {
 	if (tasks === 0 && events > 0) return `Turned your note into ${count(events, 'event')}`;
 	if (tasks <= 1 && events === 0) return 'Tidied up your note';
 	return `Split your note into ${count(tasks, 'task')}${events ? ` and ${count(events, 'event')}` : ''}`;
+}
+
+/** How many tasks a ticket feed refresh updated. A task whose title and notes both changed counts once. */
+export function ticketsText(activity: BatchApplied['activity']): string {
+	const tasks = new Set(activity.filter((a) => a.entity === 'task').map((a) => a.entity_id));
+	return `Ticket feed updated ${count(tasks.size, 'task')}`;
 }
 
 export const toasts = new Toasts();

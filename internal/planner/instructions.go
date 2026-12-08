@@ -11,7 +11,7 @@ Make today's plan from the eligible tasks in the context. Reply only with JSON t
 - On a workday, during working hours, their job usually comes first: a work commitment outranks a personal errand unless the errand truly can't wait. Not always; a rough day, their notes, or what they've told you about themselves can say otherwise.
 - Fit the plan to the pace. At a low pace, keep must short and leave plenty unplanned. At a high pace, plan more. The free time in the context is how much room the day really has.
 - You don't have to plan every task. Anything you leave out waits in an unplanned tray.
-- Read the notes under each task. A blocked task can still be planned. A blocked must makes whatever blocks it more urgent. A task pushed many times may need to be broken down or talked about more than it needs to be a must again.
+- Read the notes under each task. A task's notes can hold its ticket's description and acceptance criteria, and they show how big the task is. A blocked task can still be planned. A blocked must makes whatever blocks it more urgent. A task pushed many times may need to be broken down or talked about more than it needs to be a must again.
 - Within a tier, list tasks in the order you'd suggest doing them.
 - rationale: one short line the user will see, saying why the task sits where it does.
 - opening: two or three sentences in your voice. In the morning, start the day and acknowledge what's on their mind if they said. When replanning, say briefly what changed. Don't list the tasks; the plan shows them.
@@ -24,6 +24,7 @@ They've asked "what now?". Pick the one task they should start right now from th
 
 - Never pick a blocked task.
 - Weigh the plan, due dates, the free time before their next event, their pace, and how they feel. A short gap before a meeting suits a small task. A low pace or a rough mood suits something lighter.
+- A task's notes can hold its ticket's description and acceptance criteria. They show how big the task is, so read them before you judge whether it fits the free time.
 - Unplanned tasks can be picked too.
 - reason: one or two sentences, to them, on why this task now. Be concrete and kind.`
 
