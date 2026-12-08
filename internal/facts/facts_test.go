@@ -1,6 +1,7 @@
 package facts_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -260,6 +261,44 @@ func TestDuration(t *testing.T) {
 		if got := facts.Duration(d); got != want {
 			t.Errorf("Duration(%v) = %q, want %q", d, got, want)
 		}
+	}
+}
+
+func TestCutNotes(t *testing.T) {
+	cases := []struct {
+		name    string
+		notes   string
+		want    string
+		wantCut bool
+	}{
+		{"empty", "", "", false},
+		{"3,999 characters", strings.Repeat("a", 3999), strings.Repeat("a", 3999), false},
+		{"4,000 characters", strings.Repeat("a", 4000), strings.Repeat("a", 4000), false},
+		{"4,001 characters", strings.Repeat("a", 4001), strings.Repeat("a", 3999) + "…", true},
+		{"multi-byte characters under the limit", strings.Repeat("é", 4000), strings.Repeat("é", 4000), false},
+		{"multi-byte characters over the limit", strings.Repeat("日", 4001), strings.Repeat("日", 3999) + "…", true},
+		{"lines kept", strings.Repeat("a\n", 3000), strings.Repeat("a\n", 1999) + "a" + "…", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, cut := facts.CutNotes(c.notes)
+			if got != c.want || cut != c.wantCut {
+				t.Errorf("CutNotes() = (%d runes, %v), want (%d runes, %v)",
+					len([]rune(got)), cut, len([]rune(c.want)), c.wantCut)
+			}
+		})
+	}
+}
+
+func TestComputeCarriesEachTasksNotes(t *testing.T) {
+	notes := "Story · In Progress\n\nAcceptance:\n- users stay signed in"
+	f := facts.Compute(facts.Input{Now: at(5, 9, 0), Loc: loc, EndOfDay: "17:30", Tasks: []domain.Task{
+		task(1, "with notes", func(t *domain.Task) { t.Notes = notes }),
+		task(2, "without notes"),
+		task(3, "done", status(domain.StatusDone), func(t *domain.Task) { t.Notes = "not shown" }),
+	}})
+	if len(f.Tasks) != 2 || f.Tasks[0].Notes != notes || f.Tasks[1].Notes != "" {
+		t.Errorf("tasks = %+v", f.Tasks)
 	}
 }
 

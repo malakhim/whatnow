@@ -67,6 +67,129 @@ func TestUpdateTaskChangesOnlyTheNamedFields(t *testing.T) {
 	}
 }
 
+func TestListTasksCutsEachTasksNotes(t *testing.T) {
+	f := newFixture(t)
+	long := strings.Repeat("line\n\n", 1000)
+	short := strings.Repeat("s", 300)
+	a := f.task(t, service.TaskFields{Title: "Long notes", Notes: long})
+	b := f.task(t, service.TaskFields{Title: "Short notes", Notes: short})
+
+	got := results(t, f, call("c1", "list_tasks", map[string]any{"status": "open"}))
+	if got[0].IsError {
+		t.Fatal(got[0].Content)
+	}
+	var briefs []map[string]any
+	if err := json.Unmarshal([]byte(got[0].Content), &briefs); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]map[string]any{}
+	for _, br := range briefs {
+		byID[int64(br["id"].(float64))] = br
+	}
+	// The cut keeps the note's lines and blank lines.
+	if wantLong := string([]rune(long)[:3999]) + "…"; byID[a.ID]["notes"] != wantLong || byID[a.ID]["notes_cut"] != true {
+		t.Errorf("long task = %.80q…, notes_cut = %v", byID[a.ID]["notes"], byID[a.ID]["notes_cut"])
+	}
+	if _, marked := byID[b.ID]["notes_cut"]; byID[b.ID]["notes"] != short || marked {
+		t.Errorf("short task = %v", byID[b.ID])
+	}
+}
+
+func TestUpdateTaskRefusesToWriteBackACutNote(t *testing.T) {
+	f := newFixture(t)
+	long := strings.Repeat("a", 5000)
+	cut := strings.Repeat("a", 3999) + "…"
+	task := f.task(t, service.TaskFields{Title: "Fix the login", Notes: long})
+	notes := func(value string) map[string]any {
+		return map[string]any{"task_id": task.ID, "changes": []map[string]string{{"field": "notes", "value": value}}}
+	}
+
+	got := results(t, f, call("c1", "update_task", notes(cut+"\nAsk Sam")))
+	if !got[0].IsError || !strings.Contains(got[0].Content, fmt.Sprintf("task #%d's notes were cut", task.ID)) {
+		t.Errorf("result = %+v", got[0])
+	}
+	after, _ := f.svc.GetTask(context.Background(), task.ID)
+	if after.Notes != long {
+		t.Errorf("notes = %d characters, want the original %d", len(after.Notes), len(long))
+	}
+
+	// Other fields in a refused call stay as they were too.
+	got = results(t, f, call("c2", "update_task", map[string]any{"task_id": task.ID, "changes": []map[string]string{
+		{"field": "feeling", "value": "dreading it"}, {"field": "notes", "value": cut}}}))
+	after, _ = f.svc.GetTask(context.Background(), task.ID)
+	if !got[0].IsError || after.Feeling != "" {
+		t.Errorf("result = %+v, feeling = %q", got[0], after.Feeling)
+	}
+}
+
+func TestUpdateTaskRefusesToWriteBackACutNoteAsTheContextShowsIt(t *testing.T) {
+	f := newFixture(t)
+	// The AI context trims each line's trailing space and drops blank lines, so the excerpt a model
+	// copies from it differs from the cut text in a tool result.
+	long := strings.Repeat("ab  \r\n\r\n", 1000)
+	task := f.task(t, service.TaskFields{Title: "Fix the login", Notes: long})
+	cases := map[string]string{
+		"trimmed":  strings.Repeat("ab\n", 500) + "…\nAsk Sam",
+		"indented": "    " + strings.Repeat("ab\n    ", 500) + "…\n    Ask Sam",
+	}
+
+	for name, value := range cases {
+		got := results(t, f, call("c-"+name, "update_task", map[string]any{"task_id": task.ID,
+			"changes": []map[string]string{{"field": "notes", "value": value}}}))
+		after, _ := f.svc.GetTask(context.Background(), task.ID)
+		if !got[0].IsError || after.Notes != long {
+			t.Errorf("%s: result = %+v, notes kept = %v", name, got[0], after.Notes == long)
+		}
+	}
+}
+
+func TestUpdateTaskAddsToNotesAtTheLimit(t *testing.T) {
+	f := newFixture(t)
+	whole := strings.Repeat("a", 4000)
+	task := f.task(t, service.TaskFields{Title: "Fix the login", Notes: whole})
+
+	got := results(t, f, call("c1", "update_task", map[string]any{"task_id": task.ID, "changes": []map[string]string{
+		{"field": "notes", "value": whole + "\nAsk Sam"}}}))
+	if got[0].IsError {
+		t.Fatal(got[0].Content)
+	}
+	after, _ := f.svc.GetTask(context.Background(), task.ID)
+	if after.Notes != whole+"\nAsk Sam" {
+		t.Errorf("notes = %d characters, want the whole notes and the new line", len(after.Notes))
+	}
+}
+
+func TestUpdateTaskReplacesACutNote(t *testing.T) {
+	f := newFixture(t)
+	task := f.task(t, service.TaskFields{Title: "Fix the login", Notes: strings.Repeat("a", 5000)})
+
+	got := results(t, f, call("c1", "update_task", map[string]any{"task_id": task.ID, "changes": []map[string]string{
+		{"field": "notes", "value": "Waiting on Sam"}}}))
+	if got[0].IsError {
+		t.Fatal(got[0].Content)
+	}
+	after, _ := f.svc.GetTask(context.Background(), task.ID)
+	if after.Notes != "Waiting on Sam" {
+		t.Errorf("notes = %q", after.Notes)
+	}
+}
+
+func TestUpdateTaskLeavesALongNoteAloneWhenItsNotesAreNotChanged(t *testing.T) {
+	f := newFixture(t)
+	long := strings.Repeat("a", 5000)
+	task := f.task(t, service.TaskFields{Title: "Fix the login", Notes: long})
+
+	got := results(t, f, call("c1", "update_task", map[string]any{"task_id": task.ID, "changes": []map[string]string{
+		{"field": "feeling", "value": "dreading it"}}}))
+	if got[0].IsError {
+		t.Fatal(got[0].Content)
+	}
+	after, _ := f.svc.GetTask(context.Background(), task.ID)
+	if after.Notes != long || after.Feeling != "dreading it" {
+		t.Errorf("after = %+v", after)
+	}
+}
+
 func TestPushTaskCountsAndMustBeLater(t *testing.T) {
 	f := newFixture(t)
 	task := f.task(t, service.TaskFields{Title: "Clean the garage"})

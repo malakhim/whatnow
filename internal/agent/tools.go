@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jameynakama/whatnow/internal/domain"
+	"github.com/jameynakama/whatnow/internal/facts"
 	"github.com/jameynakama/whatnow/internal/integrations"
 	js "github.com/jameynakama/whatnow/internal/jsonschema"
 	"github.com/jameynakama/whatnow/internal/llm"
@@ -64,7 +65,7 @@ var tools = []tool{
 	{"list_tasks", "List tasks with one status, including ones the context leaves out: done, dropped, and put off until later.",
 		js.Object(js.Prop("status", js.Enum("Which tasks to list.", "open", "done", "dropped"))), listTasks},
 	{"create_task", "Add a task. It waits in the unplanned tray until the next replan.", js.Object(taskProps...), createTask},
-	{"update_task", "Change some of a task's fields. To put a task off, use push_task instead.",
+	{"update_task", "Change some of a task's fields. A notes change replaces the whole notes. To put a task off, use push_task instead.",
 		js.Object(js.Prop("task_id", taskID),
 			js.Prop("changes", changes("title", "notes", "size", "energy", "feeling", "due_on", "not_before"))), updateTask},
 	{"complete_task", "Mark a task done.", js.Object(js.Prop("task_id", taskID)), statusTool(domain.StatusDone, "Done")},
@@ -137,6 +138,7 @@ type brief struct {
 	Title     string         `json:"title"`
 	Status    domain.Status  `json:"status"`
 	Notes     string         `json:"notes,omitempty"`
+	NotesCut  bool           `json:"notes_cut,omitempty"`
 	Size      *domain.Size   `json:"size,omitempty"`
 	Energy    *domain.Energy `json:"energy,omitempty"`
 	Feeling   string         `json:"feeling,omitempty"`
@@ -145,7 +147,8 @@ type brief struct {
 }
 
 func briefOf(t domain.Task) brief {
-	return brief{ID: t.ID, Title: t.Title, Status: t.Status, Notes: t.Notes, Size: t.Size, Energy: t.Energy,
+	notes, cut := facts.CutNotes(t.Notes)
+	return brief{ID: t.ID, Title: t.Title, Status: t.Status, Notes: notes, NotesCut: cut, Size: t.Size, Energy: t.Energy,
 		Feeling: t.Feeling, DueOn: t.DueOn, NotBefore: t.NotBefore}
 }
 
@@ -248,6 +251,11 @@ func updateTask(ctx context.Context, t *turn, input json.RawMessage) (string, an
 		default:
 			return "", nil, fmt.Errorf("%w: a task has no field %q", service.ErrInvalid, c.Field)
 		}
+	}
+	if f.Notes != task.Notes && facts.HoldsCutNotes(task.Notes, f.Notes) {
+		return "", nil, fmt.Errorf("%w: task #%d's notes were cut when you read them, so the text you set holds only their start. "+
+			"A notes change replaces the whole notes. Set the notes to the text you mean them to be, or leave them alone",
+			service.ErrInvalid, task.ID)
 	}
 	batch, err := t.batch(ctx)
 	if err != nil {
