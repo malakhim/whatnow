@@ -128,3 +128,73 @@ test('Move puts a card in another tier, or the tray', async ({ page }) => {
 	await card.getByRole('button', { name: 'Unplanned' }).click();
 	await expect(page.locator('section').filter({ has: page.getByRole('heading', { name: 'Unplanned' }) }).getByText('call mom')).toBeVisible();
 });
+
+test('Delete removes a card without asking, and Undo puts it back in its tier', async ({ page }) => {
+	const dialogs: string[] = [];
+	page.on('dialog', (dialog) => {
+		dialogs.push(dialog.message());
+		void dialog.dismiss();
+	});
+	await page.goto('/');
+	const should = page.locator('section').filter({ has: page.getByRole('heading', { name: 'should' }) });
+	const card = page.locator('article').filter({ hasText: 'call mom' });
+	await expect(should.getByText('call mom')).toBeVisible();
+
+	await card.getByLabel('More actions').click();
+	await expect(card.locator('.menu > button, .menu > details > summary')).toHaveText([
+		'Edit',
+		'Push to tomorrow',
+		'Drop',
+		'Move ›',
+		'Delete'
+	]);
+	await card.getByRole('button', { name: 'Delete' }).click();
+
+	await expect(page.getByRole('status').filter({ hasText: 'Deleted: call mom' })).toBeVisible();
+	await expect(card).toHaveCount(0);
+	expect(dialogs).toEqual([]);
+
+	await page.getByRole('button', { name: 'Undo' }).click();
+	await expect(should.getByText('call mom')).toBeVisible();
+});
+
+test('Delete leaves a task in no All tasks filter, and a dropped card offers Restore only', async ({ page }) => {
+	await page.goto('/');
+	const today = page.locator('article');
+
+	await today.filter({ hasText: 'call mom' }).getByLabel('More actions').click();
+	await today.filter({ hasText: 'call mom' }).getByRole('button', { name: 'Delete' }).click();
+	await expect(page.getByRole('status').filter({ hasText: 'Deleted: call mom' })).toBeVisible();
+
+	await today.filter({ hasText: 'buy milk' }).getByLabel('More actions').click();
+	await today.filter({ hasText: 'buy milk' }).getByRole('button', { name: 'Drop' }).click();
+	await expect(page.getByRole('status').filter({ hasText: 'Dropped: buy milk' })).toBeVisible();
+
+	await page.goto('/tasks');
+	const listed = page.locator('article');
+	const milk = listed.filter({ hasText: 'buy milk' });
+
+	await page.getByRole('tab', { name: 'All', exact: true }).click();
+	await expect(milk).toBeVisible();
+	await expect(listed.filter({ hasText: 'call mom' })).toHaveCount(0);
+
+	await page.getByRole('tab', { name: 'Dropped' }).click();
+	await expect(milk).toBeVisible();
+	await expect(listed.filter({ hasText: 'call mom' })).toHaveCount(0);
+	await expect(milk.getByRole('button', { name: 'Restore' })).toBeVisible();
+	await expect(milk.getByLabel('More actions')).toHaveCount(0);
+});
+
+test('Delete closes the What now? panel when it deletes the picked task', async ({ page }) => {
+	await page.goto('/');
+	await page.getByRole('button', { name: 'What now?' }).click();
+	const pick = page.locator('section', { hasText: 'Do this now' });
+	await expect(pick.getByRole('heading', { name: 'buy milk' })).toBeVisible();
+
+	const card = page.locator('article').filter({ hasText: 'buy milk' });
+	await card.getByLabel('More actions').click();
+	await card.getByRole('button', { name: 'Delete' }).click();
+	await expect(page.getByRole('status').filter({ hasText: 'Deleted: buy milk' })).toBeVisible();
+	await expect(card).toHaveCount(0);
+	await expect(pick).toHaveCount(0);
+});

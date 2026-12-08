@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -61,7 +62,8 @@ type state struct {
 	last     *domain.Day
 	day      *domain.Day
 	plan     *domain.Plan
-	moves    []string // today's moves by hand, oldest first, as their plans' reasons
+	deleted  map[int64]bool // tasks the latest plan names that are now deleted
+	moves    []string       // today's moves by hand, oldest first, as their plans' reasons
 	facts    facts.Facts
 	settings settings.Settings
 	model    llm.Client
@@ -135,7 +137,30 @@ func (p *Planner) gather(ctx context.Context, withModel bool) (state, error) {
 	}
 	st.facts = facts.Compute(facts.Input{Now: now, Loc: p.loc, EndOfDay: st.settings.EndOfDay, Tasks: tasks,
 		Blockers: blockers, Events: events, PushCounts: pushes, Musts: musts})
+	st.hideDeleted(tasks)
 	return st, nil
+}
+
+// hideDeleted keeps a deleted task out of what the model reads. The latest plan and a move by
+// hand still name the task until a later plan replaces them, and an undo brings the task back, so
+// they stay as saved. Only the rendering skips them.
+func (st *state) hideDeleted(tasks []domain.Task) {
+	known := make(map[int64]bool, len(tasks))
+	for _, t := range tasks {
+		known[t.ID] = true
+	}
+	if st.plan != nil {
+		st.deleted = map[int64]bool{}
+		for _, e := range st.plan.Entries {
+			if !known[e.TaskID] {
+				st.deleted[e.TaskID] = true
+			}
+		}
+	}
+	st.moves = slices.DeleteFunc(st.moves, func(reason string) bool {
+		id, ok := moveTask(reason)
+		return ok && !known[id]
+	})
 }
 
 // context renders the live context layer: the last day, then the live state.
@@ -174,7 +199,7 @@ func (st state) live() string {
 	for _, tier := range []domain.Tier{domain.TierMust, domain.TierShould, domain.TierCould} {
 		var ids []string
 		for _, e := range st.plan.Entries {
-			if e.Tier == tier {
+			if e.Tier == tier && !st.deleted[e.TaskID] {
 				ids = append(ids, fmt.Sprintf("#%d", e.TaskID))
 				planned[e.TaskID] = true
 			}

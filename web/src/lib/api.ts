@@ -347,6 +347,7 @@ export const api = {
 	createTask: (fields: TaskFields) => request<Mutation & { data: Task }>('POST', '/tasks', fields),
 	setStatus: (id: number, status: Status) =>
 		request<Mutation>('POST', `/tasks/${id}/status`, { status }),
+	deleteTask: (id: number) => request<Mutation>('DELETE', `/tasks/${id}`),
 	push: (id: number, until: string) => request<Mutation>('POST', `/tasks/${id}/push`, { until }),
 	/** Puts a task in a tier of today's plan, or out of it with null. There's no undo. */
 	move: (id: number, tier: Tier | null) => request<Mutation>('POST', `/tasks/${id}/move`, { tier }),

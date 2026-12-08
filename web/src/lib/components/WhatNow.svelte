@@ -4,7 +4,7 @@
 
 	interface Props {
 		pick: Pick;
-		task: Task | undefined;
+		task: Task;
 		asking: boolean;
 		/** Asks again without this task, with the user's optional reason. */
 		onnotthis: (reason: string) => void;
@@ -16,7 +16,7 @@
 	let reason = $state('');
 
 	async function done() {
-		if (await toasts.track(`Done: ${task?.title}`, () => api.setStatus(pick.task_id, 'done'))) {
+		if (await toasts.track(`Done: ${task.title}`, () => api.setStatus(pick.task_id, 'done'))) {
 			onclose();
 		}
 	}
@@ -32,7 +32,7 @@
 <section class="sticker whatnow" aria-live="polite" data-task={pick.task_id}>
 	<button class="close" aria-label="Close" onclick={onclose}>✕</button>
 	<p class="label">Do this now</p>
-	<h2>{task?.title ?? 'That task'}</h2>
+	<h2>{task.title}</h2>
 	<p>{pick.reason}</p>
 	{#if explaining}
 		<form onsubmit={notThis}>

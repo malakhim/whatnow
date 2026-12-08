@@ -59,7 +59,7 @@ func TestReplanReasons(t *testing.T) {
 			domain.TriggerEdit, []string{`#7 "t" is due now`}},
 		{"undoing a create", act("task", 7, nil, task(7, dueToday)), true, domain.TriggerEdit, nil},
 		{"dropped a must", act("task", 1, task(1, nil), task(1, dropped)), false, domain.TriggerEdit, []string{`the must #1 "t" was dropped`}},
-		{"deleted a must", act("task", 1, task(1, nil), task(1, gone)), false, domain.TriggerEdit, []string{`the must #1 "t" was dropped`}},
+		{"deleted a must", act("task", 1, task(1, nil), task(1, gone)), false, domain.TriggerEdit, []string{"a must was deleted"}},
 		{"finished a must", act("task", 1, task(1, nil), task(1, done)), false, domain.TriggerEdit, nil},
 		{"dropped a could", act("task", 2, task(2, nil), task(2, dropped)), false, domain.TriggerEdit, nil},
 		{"blocker on a must", act("blocker", 1, nil, domain.Blocker{TaskID: 1, BlockedByID: 9}), false, domain.TriggerEdit,

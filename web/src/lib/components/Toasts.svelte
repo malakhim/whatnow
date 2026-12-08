@@ -17,10 +17,10 @@
 			class:paused={toast.paused}
 			style:--lifetime="{toast.life}ms"
 			role="status"
-			onpointerenter={() => toasts.pause(toast.id)}
-			onpointerleave={() => toasts.resume(toast.id)}
-			onfocusin={() => toasts.pause(toast.id)}
-			onfocusout={() => toasts.resume(toast.id)}
+			onpointerenter={() => toasts.pause(toast.id, 'pointer')}
+			onpointerleave={() => toasts.resume(toast.id, 'pointer')}
+			onfocusin={() => toasts.pause(toast.id, 'focus')}
+			onfocusout={() => toasts.resume(toast.id, 'focus')}
 		>
 			<span class="fill" aria-hidden="true"></span>
 			{#if toast.success}<span class="tick" aria-hidden="true">✓</span>{/if}

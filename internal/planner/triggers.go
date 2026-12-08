@@ -111,7 +111,10 @@ func replanReasons(acts []domain.Activity, musts map[int64]bool, today domain.Da
 			switch {
 			case hadA && dueNow(af, today) && !(hadB && dueNow(b, today)):
 				reasons = append(reasons, fmt.Sprintf("#%d %q is due now", af.ID, af.Title))
-			case musts[a.EntityID] && hadB && live(b) && (!hadA || af.Status == domain.StatusDropped || af.DeletedAt != nil):
+			case musts[a.EntityID] && hadB && live(b) && (!hadA || af.DeletedAt != nil):
+				// A deleted task must not reach the model, so the reason names nothing about it.
+				reasons = append(reasons, "a must was deleted")
+			case musts[a.EntityID] && hadB && live(b) && af.Status == domain.StatusDropped:
 				reasons = append(reasons, fmt.Sprintf("the must #%d %q was dropped", b.ID, b.Title))
 			}
 		case "blocker":

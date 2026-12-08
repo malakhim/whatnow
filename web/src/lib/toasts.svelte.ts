@@ -8,7 +8,7 @@ export interface Toast {
 	batch?: number;
 	error?: boolean;
 	success?: boolean;
-	/** Set while hovered or focused: the countdown and its fill stand still. */
+	/** Set while hovered, focused, or held for a hidden tab: the countdown and its fill stand still. */
 	paused?: boolean;
 	/** How long it stays, in ms. Its fill sweeps across in the same time. */
 	life: number;
@@ -21,10 +21,14 @@ const lifetime = 5000;
 /** A nudge stays longer: it arrives unasked, often while you're looking elsewhere. */
 const nudgeLifetime = 30_000;
 
+/** Why a countdown stands still. It runs again only when none of these still holds. */
+export type Hold = 'pointer' | 'focus' | 'hidden';
+
 interface Timer {
 	handle: ReturnType<typeof setTimeout>;
 	endsAt: number;
 	left: number;
+	holds: Set<Hold>;
 }
 
 export class Toasts {
@@ -41,26 +45,35 @@ export class Toasts {
 	}
 
 	#run(id: number, ms: number): void {
-		this.#timers.set(id, { handle: setTimeout(() => this.dismiss(id), ms), endsAt: Date.now() + ms, left: ms });
+		this.#timers.set(id, {
+			handle: setTimeout(() => this.dismiss(id), ms),
+			endsAt: Date.now() + ms,
+			left: ms,
+			holds: new Set()
+		});
 	}
 
 	/** Stops a toast's countdown where it is, so reaching Undo is never a race. */
-	pause(id: number): void {
+	pause(id: number, hold: Hold): void {
 		const timer = this.#timers.get(id);
 		const toast = this.items.find((t) => t.id === id);
-		if (!timer || !toast || toast.paused) return;
-		clearTimeout(timer.handle);
-		timer.left = Math.max(0, timer.endsAt - Date.now());
-		toast.paused = true;
+		if (!timer || !toast) return;
+		if (timer.holds.size === 0) {
+			clearTimeout(timer.handle);
+			timer.left = Math.max(0, timer.endsAt - Date.now());
+			toast.paused = true;
+		}
+		timer.holds.add(hold);
 	}
 
-	/** Restarts a paused countdown for only the time it had left. */
-	resume(id: number): void {
+	/** Lets go of one hold. The countdown restarts for only the time it had left, once no hold remains. */
+	resume(id: number, hold: Hold): void {
 		const timer = this.#timers.get(id);
 		const toast = this.items.find((t) => t.id === id);
-		if (!timer || !toast?.paused) return;
+		if (!timer || !toast || !timer.holds.delete(hold) || timer.holds.size > 0) return;
 		toast.paused = false;
-		this.#run(id, timer.left);
+		timer.endsAt = Date.now() + timer.left;
+		timer.handle = setTimeout(() => this.dismiss(id), timer.left);
 	}
 
 	show(text: string, batch?: number): void {
@@ -83,15 +96,15 @@ export class Toasts {
 	/** A nudge shown in the page, for when the browser won't show notifications. */
 	nudge(text: string, action?: Toast['action']): void {
 		const id = this.#add({ text, nudge: true, action }, nudgeLifetime);
-		if (this.#hidden) this.pause(id);
+		if (this.#hidden) this.pause(id, 'hidden');
 	}
 
 	/** Nudges wait while the tab is hidden, so one that fires meanwhile is there when you look. */
 	hidden(hidden: boolean): void {
 		this.#hidden = hidden;
 		for (const t of this.items.filter((t) => t.nudge)) {
-			if (hidden) this.pause(t.id);
-			else this.resume(t.id);
+			if (hidden) this.pause(t.id, 'hidden');
+			else this.resume(t.id, 'hidden');
 		}
 	}
 

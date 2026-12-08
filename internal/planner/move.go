@@ -50,7 +50,7 @@ func (p *Planner) Move(ctx context.Context, taskID int64, tier domain.Tier) (dom
 	saved, err := p.svc.SavePlan(ctx, domain.Plan{
 		DayID:    st.day.ID,
 		Trigger:  domain.TriggerMove,
-		Reason:   fmt.Sprintf("#%d %q from %s to %s", taskID, tf.Task.Title, from, to),
+		Reason:   moveReason(taskID, tf.Task.Title, from, to),
 		Opening:  st.plan.Opening,
 		Entries:  entries,
 		Fallback: st.plan.Fallback,
@@ -60,4 +60,15 @@ func (p *Planner) Move(ctx context.Context, taskID int64, tier domain.Tier) (dom
 	}
 	p.hub.Publish(stream.Message{Type: "plan.updated", Data: saved})
 	return saved, nil
+}
+
+func moveReason(id int64, title, from, to string) string {
+	return fmt.Sprintf("#%d %q from %s to %s", id, title, from, to)
+}
+
+// moveTask reads the task back out of a reason, since a saved plan keeps only the text.
+func moveTask(reason string) (int64, bool) {
+	var id int64
+	_, err := fmt.Sscanf(reason, "#%d ", &id)
+	return id, err == nil
 }
