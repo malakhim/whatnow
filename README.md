@@ -37,12 +37,12 @@ For a feel of a whole day, from the morning brain dump to the wrap-up, read [dem
   *Token*. The address answers `{"details": [{"key", "text"}]}`. whatnow asks before each plan,
   pick, review, and chat reply, and sends the details to your AI provider. Turning the Ticket feed
   off also stops the details.
+  Plans, *what now?*, reviews, and chat send each task's notes to your AI provider, cut at 4,000
+  characters.
   When you start the day, whatnow also asks the Ticket feed for every ticket it lists and updates
   each open task that holds exactly one listed key and that no other open task holds. It leaves a
   title or notes you changed alone, and adds the ticket text after notes it hasn't written. If the
   feed can't answer, the day still starts and the plan still runs.
-  Plans, *what now?*, reviews, and chat send each task's notes to your AI provider, cut at 4,000
-  characters.
   Other pulls happen only when you ask, from the morning brain dump or from settings. When hosted
   whatnow can't reach your Jira, because it's behind a VPN or on an intranet, set Jira to *From my
   computer* and run `whatnow jira setup` once on a Mac that can reach it (install with

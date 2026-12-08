@@ -124,6 +124,25 @@ func TestReplanLaterInTheDaySendsNoRefresh(t *testing.T) {
 	}
 }
 
+func TestStartDayWithNoRefreshSetStartsAndPlans(t *testing.T) {
+	f := newFixture(t)
+	f.configured = false
+	f.task(t, service.TaskFields{Title: "a"})
+	logged := captureLog(t)
+
+	day, plan, err := f.planner.StartDay(context.Background(), 3, "", nil)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if day.Pace != 3 || plan.Version != 1 || len(plan.Entries) != 1 {
+		t.Errorf("day %+v, plan %+v; want the day started and planned", day, plan)
+	}
+	if got := logged.String(); strings.Contains(got, "ticket refresh") {
+		t.Errorf("log = %q, want no refresh to have run", got)
+	}
+}
+
 func TestStartDayLogsAFailedRefreshAndPlansAnyway(t *testing.T) {
 	f := newFixture(t)
 	f.configured = false
