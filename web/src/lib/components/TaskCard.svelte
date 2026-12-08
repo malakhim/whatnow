@@ -50,6 +50,10 @@
 		menuOpen = false;
 		toasts.track(`Dropped: ${task.title}`, () => api.setStatus(task.id, 'dropped'));
 	}
+	function remove() {
+		menuOpen = false;
+		toasts.track(`Deleted: ${task.title}`, () => api.deleteTask(task.id));
+	}
 	function move(to: Tier | null, label: string) {
 		menuOpen = false;
 		toasts.track(`Moved to ${label}: ${task.title}`, () => api.move(task.id, to));
@@ -144,6 +148,7 @@
 						{/each}
 					</details>
 				{/if}
+				<button class="danger" onclick={remove}>Delete</button>
 			</div>
 		</details>
 	{/if}
@@ -300,6 +305,9 @@
 	}
 	.menu button:disabled {
 		opacity: 0.4;
+	}
+	.menu button.danger {
+		color: var(--danger);
 	}
 	.sub summary {
 		list-style: none;

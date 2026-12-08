@@ -83,7 +83,7 @@
 		<button class="btn" onclick={() => editor.openNew()}>+ Task</button>
 	</div>
 
-	{#if pick}
+	{#if pick && pickTask}
 		<WhatNow
 			{pick}
 			task={pickTask}
