@@ -284,6 +284,131 @@ func TestRepeatsAndTheCap(t *testing.T) {
 	}
 }
 
+func refresh(t *testing.T, c integrations.Config) ([]integrations.Ticket, error) {
+	t.Helper()
+	return New(nil).Refresh(context.Background(), c)
+}
+
+func TestRefreshSendsThePullsRequestAndListsEveryTicketPastTheCap(t *testing.T) {
+	srv, got := serve(t, http.StatusOK, feedBody(t, numbered(60), 5))
+	tickets, err := refresh(t, cfg(srv.URL+"/tickets", "t0k"))
+	if diff := cmp.Diff(numbered(60), tickets); diff != "" || err != nil {
+		t.Errorf("err %v, tickets (-want +got):\n%s", err, diff)
+	}
+	if got.count != 1 {
+		t.Fatalf("the feed got %d requests, want 1", got.count)
+	}
+	if got.last.Method != http.MethodGet || got.last.RequestURI != "/tickets" || got.last.Header.Get("Authorization") != "Bearer t0k" {
+		t.Errorf("the feed got %s %s", got.last.Method, got.last.RequestURI)
+	}
+}
+
+func TestRefreshKeepsTheFirstTicketOfARepeatedKey(t *testing.T) {
+	tickets := []integrations.Ticket{
+		{Key: "acme-7", Title: "First"},
+		{Key: "ACME-8", Title: "Write the release notes"},
+		{Key: " ACME-7 ", Title: "Second"},
+	}
+	srv, _ := serve(t, http.StatusOK, feedBody(t, tickets, 0))
+	got, err := refresh(t, cfg(srv.URL, ""))
+	if diff := cmp.Diff(tickets[:2], got); diff != "" || err != nil {
+		t.Errorf("err %v, tickets (-want +got):\n%s", err, diff)
+	}
+}
+
+func TestAnEmptyFeedRefreshesWithNoTickets(t *testing.T) {
+	srv, _ := serve(t, http.StatusOK, `{"tickets": []}`)
+	got, err := refresh(t, cfg(srv.URL, ""))
+	if err != nil || got == nil || len(got) != 0 {
+		t.Errorf("err %v, tickets %#v", err, got)
+	}
+}
+
+func TestABadTicketFailsTheWholeRefresh(t *testing.T) {
+	script := func(key string) integrations.Ticket {
+		return integrations.Ticket{Key: key, Title: "Open the report", URL: "javascript:alert(1)"}
+	}
+	cases := map[string]struct {
+		tickets []integrations.Ticket
+		want    string
+	}{
+		"A ticket without a title":  {tickets: append(numbered(2), integrations.Ticket{Key: "ACME-3", Title: " "}), want: "every ticket needs a key and a title"},
+		"A script link":             {tickets: append(numbered(2), script("ACME-9")), want: "ACME-9's address isn't a web address"},
+		"A bad ticket past the cap": {tickets: append(numbered(50), script("ACME-51")), want: "ACME-51's address isn't a web address"},
+		"A bad repeat":              {tickets: append(numbered(1), script("acme-1")), want: "acme-1's address isn't a web address"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv, _ := serve(t, http.StatusOK, feedBody(t, c.tickets, 0))
+			got, err := refresh(t, cfg(srv.URL, ""))
+			if err == nil || err.Error() != c.want || got != nil {
+				t.Errorf("err %v, tickets %+v; want %q", err, got, c.want)
+			}
+		})
+	}
+}
+
+// The refresh's errors are the pull's words, so a user who sees one in the log can match it to the
+// chip a manual pull shows.
+func TestRefreshErrorsAreThePullsWords(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	cases := map[string]struct {
+		addr   string
+		token  string
+		status int
+		body   string
+		want   string
+	}{
+		"Nothing answers":                 {addr: gone.URL + "/tickets", want: "Can't reach the ticket feed — is it running?"},
+		"Not a URL":                       {addr: "localhost", want: "that address isn't a URL, such as http://localhost:8080/tickets"},
+		"A non-200 answer with a message": {status: http.StatusBadGateway, body: failure("GitHub rate limit reached"), want: "GitHub rate limit reached"},
+		"Token rejected":                  {token: "t0k", status: http.StatusUnauthorized, want: "The ticket feed rejected the token"},
+		"Token needed":                    {status: http.StatusUnauthorized, want: "The ticket feed needs a token"},
+		"Another non-200 answer":          {status: http.StatusNotFound, body: "404 page not found", want: "The ticket feed answered 404"},
+		"JSON without tickets":            {status: http.StatusOK, body: `{"status": "ok"}`, want: "couldn't read the ticket feed's answer — is the address right?"},
+		"A more too large to count":       {status: http.StatusOK, body: feedBody(t, numbered(51), math.MaxInt), want: "couldn't read the ticket feed's answer — is the address right?"},
+		"Too large":                       {status: http.StatusOK, body: padded(8<<20 + 1), want: "The ticket feed's response was too large to read"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if c.addr == "" {
+				srv, _ := serve(t, c.status, c.body)
+				c.addr = srv.URL + "/tickets"
+			}
+			got, err := refresh(t, cfg(c.addr, c.token))
+			if err == nil || err.Error() != c.want || got != nil {
+				t.Errorf("err %v, tickets %+v; want %q", err, got, c.want)
+			}
+			if pulled := pull(t, cfg(c.addr, c.token)); pulled.Err == nil || pulled.Err.Error() != c.want {
+				t.Errorf("the pull's err %v differs from the refresh's %q", pulled.Err, c.want)
+			}
+		})
+	}
+}
+
+func TestRefreshWaitsOnTheFeedsClientAndFailsAsSlow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	t.Cleanup(srv.Close)
+	got, err := New(&http.Client{Timeout: 50 * time.Millisecond}).Refresh(context.Background(), cfg(srv.URL, ""))
+	if err == nil || err.Error() != "The ticket feed took over 30 seconds — try again" || got != nil {
+		t.Errorf("err %v, tickets %+v", err, got)
+	}
+}
+
+func TestRefreshErrorsNeverRevealASecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(failure("t0k can't read http://" + r.Host + r.URL.Path)))
+	}))
+	t.Cleanup(srv.Close)
+	addr := srv.URL + "/s3cr3t/tickets"
+	_, err := refresh(t, cfg(addr, "t0k"))
+	if err == nil || err.Error() != "… can't read …" {
+		t.Errorf("err %v", err)
+	}
+}
+
 func TestFeedErrors(t *testing.T) {
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()

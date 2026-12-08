@@ -83,7 +83,10 @@ type Feed struct {
 	client *http.Client
 }
 
-var _ integrations.Detailer = (*Feed)(nil)
+var (
+	_ integrations.Detailer  = (*Feed)(nil)
+	_ integrations.Refresher = (*Feed)(nil)
+)
 
 // New returns the integration. A nil client means one that gives up after 30 seconds. The feed
 // never follows a redirect, which would send the address, and any secret in its path, to the next
@@ -116,7 +119,17 @@ func (*Feed) Fields() []integrations.Field {
 func (f *Feed) Pull(ctx context.Context, cfg integrations.Config, _, _ time.Time) []integrations.Source {
 	src := integrations.Source{Label: "Ticket feed"}
 	src.Tickets, src.More, src.Err = f.fetch(ctx, cfg.Values["url"], cfg.Values["token"])
+	if len(src.Tickets) > maxResults {
+		src.Tickets = src.Tickets[:maxResults]
+	}
 	return []integrations.Source{src}
+}
+
+// Refresh lists every ticket the feed answers with, past the pick list's cap. It fails for every
+// cause that fails a pull.
+func (f *Feed) Refresh(ctx context.Context, cfg integrations.Config) ([]integrations.Ticket, error) {
+	tickets, _, err := f.fetch(ctx, cfg.Values["url"], cfg.Values["token"])
+	return tickets, err
 }
 
 // answer is a feed's 200. Tickets is a pointer so that JSON without the array, such as another
@@ -126,9 +139,9 @@ type answer struct {
 	More    int                    `json:"more"`
 }
 
-// fetch returns the feed's tickets, checked and folded, and how many more there were. Its errors
-// never wrap the URL parser's or the client's, which repeat the address, and hide whatever the
-// feed echoes of the token, the address, or its path.
+// fetch returns the feed's tickets, checked and deduped but not cut, and how many more there were
+// than the first maxResults of them. Its errors never wrap the URL parser's or the client's, which
+// repeat the address, and hide whatever the feed echoes of the token, the address, or its path.
 func (f *Feed) fetch(ctx context.Context, addr, token string) ([]integrations.Ticket, int, error) {
 	req, err := newRequest(ctx, http.MethodGet, addr, token, nil, feedWords)
 	if err != nil {
@@ -143,15 +156,16 @@ func (f *Feed) fetch(ctx context.Context, addr, token string) ([]integrations.Ti
 	if err := json.Unmarshal(body, &res); err != nil || res.Tickets == nil {
 		return nil, 0, feedWords.unreadable
 	}
-	// Every ticket is checked before the fold, so a bad one past the cap or behind a repeated key
-	// still fails the pull.
+	// Every ticket is checked before the dedupe, so a bad one past the cap or behind a repeated key
+	// still fails the answer.
 	for _, tk := range *res.Tickets {
 		if err := integrations.CheckTicket(tk); err != nil {
 			// The check's words name the ticket's key, which the feed chose.
 			return nil, 0, errors.New(hide(err.Error()))
 		}
 	}
-	tickets, overflow := fold(*res.Tickets)
+	tickets := dedupe(*res.Tickets)
+	overflow := max(len(tickets)-maxResults, 0)
 	more := max(res.More, 0)
 	// A total too large for an int would wrap negative. It's unreadable, as a more too large to
 	// decode already is.
@@ -324,24 +338,18 @@ func redactor(u *url.URL, addr, token string) func(string) string {
 	}
 }
 
-// fold keeps the first ticket for each key, compared trimmed and upper-cased as a ticket's key is
-// to a task's ref. It offers the first maxResults of them in the feed's order and counts the rest.
-// A dropped repeat is neither offered nor counted.
-func fold(tickets []integrations.Ticket) ([]integrations.Ticket, int) {
-	offered := []integrations.Ticket{}
+// dedupe keeps the first ticket for each key, compared trimmed and upper-cased as a ticket's key is
+// to a task's ref, in the feed's order.
+func dedupe(tickets []integrations.Ticket) []integrations.Ticket {
+	kept := []integrations.Ticket{}
 	seen := map[string]bool{}
-	overflow := 0
 	for _, tk := range tickets {
-		key := strings.ToUpper(strings.TrimSpace(tk.Key))
+		key := normalKey(tk.Key)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		if len(offered) == maxResults {
-			overflow++
-			continue
-		}
-		offered = append(offered, tk)
+		kept = append(kept, tk)
 	}
-	return offered, overflow
+	return kept
 }

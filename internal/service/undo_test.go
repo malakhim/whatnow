@@ -249,7 +249,7 @@ func TestUndoneTicketRefreshStaysUndone(t *testing.T) {
 	ctx := context.Background()
 	task := ticketTask(t, svc, "Fix FLEX1-666 login", "Ask Sam")
 	before := getTask(t, svc, task.ID)
-	ticket := service.TicketText{TaskID: task.ID, Title: "Login fails on Safari", Notes: "Story · To Do"}
+	ticket := ticketOf(task, "Login fails on Safari", "Story · To Do")
 	clock.advance(time.Hour)
 	batch := refreshTickets(t, svc, ticket)
 	if got := getTask(t, svc, task.ID); got.Title != "Login fails on Safari" || got.Notes != "Ask Sam\n\nStory · To Do" {
@@ -280,7 +280,7 @@ func TestUndoneTicketRefreshOfEmptyNotesFillsThemAgain(t *testing.T) {
 	svc, clock := newService(t)
 	ctx := context.Background()
 	task := ticketTask(t, svc, "Fix the login", "")
-	ticket := service.TicketText{TaskID: task.ID, Title: "Fix the login", Notes: "Story · To Do"}
+	ticket := ticketOf(task, "Fix the login", "Story · To Do")
 	batch := refreshTickets(t, svc, ticket)
 	if got := getTask(t, svc, task.ID); got.Notes != "Story · To Do" {
 		t.Fatalf("refresh wrote notes %q", got.Notes)
@@ -308,8 +308,8 @@ func TestUndoRestoresEveryTaskOfARefreshBatch(t *testing.T) {
 	ctx := context.Background()
 	a, b := ticketTask(t, svc, "Fix the login", "Ask Sam"), ticketTask(t, svc, "Fix FLEX1-666 cart", "")
 	batch := refreshTickets(t, svc,
-		service.TicketText{TaskID: a.ID, Title: "Fix the login", Notes: "Story · To Do"},
-		service.TicketText{TaskID: b.ID, Title: "Fix the cart", Notes: "Story · To Do"})
+		ticketOf(a, "Fix the login", "Story · To Do"),
+		ticketOf(b, "Fix the cart", "Story · To Do"))
 
 	if err := svc.Undo(ctx, batch); err != nil {
 		t.Fatal(err)

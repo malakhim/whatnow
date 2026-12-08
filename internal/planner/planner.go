@@ -42,6 +42,8 @@ type Planner struct {
 	fills *fills
 	// details looks up live ticket details. It is nil until SetTicketDetails sets it.
 	details func(ctx context.Context, keys []string) (map[string]string, error)
+	// refresh updates tickets' tasks as the day starts. It is nil until SetTicketRefresh sets it.
+	refresh func(ctx context.Context) error
 }
 
 const maxTokens = 8192

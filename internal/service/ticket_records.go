@@ -18,9 +18,12 @@ type TicketRecord struct {
 	Notes string
 }
 
-// TicketText is one ticket's title and notes, matched to the open task it refreshes.
+// TicketText is one ticket's title and notes, matched to the open task it refreshes. Key is the
+// ticket's key, which the task must still hold as a ref, alone among open tasks, when the refresh
+// writes.
 type TicketText struct {
 	TaskID int64
+	Key    string
 	Title  string
 	Notes  string
 }
@@ -67,13 +70,13 @@ func joinNotes(user, ticket string) string {
 	return user + "\n\n" + ticket
 }
 
-// SetTicketRecord stores what whatnow wrote to a task from its ticket, replacing any earlier record.
-func (s *Service) SetTicketRecord(ctx context.Context, taskID int64, rec TicketRecord) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
-		if _, err := liveTask(ctx, tx, taskID); err != nil {
-			return err
-		}
-		return writeTicketRecord(ctx, tx, taskID, normalizeTicketRecord(rec))
+// CreateTicketTask makes a task from a ticket's text and records that text with it, in one
+// transaction. A task made in two writes could be left with no record if the second never ran, and
+// the next refresh would then take the ticket's own copy for the user's notes and add it a second
+// time.
+func (s *Service) CreateTicketTask(ctx context.Context, batch int64, f TaskFields) (domain.Task, error) {
+	return s.createTask(ctx, batch, f, func(tx *sql.Tx, t domain.Task) error {
+		return writeTicketRecord(ctx, tx, t.ID, normalizeTicketRecord(TicketRecord{Title: t.Title, Notes: t.Notes}))
 	})
 }
 
@@ -82,19 +85,29 @@ func normalizeTicketRecord(r TicketRecord) TicketRecord {
 }
 
 // RefreshTickets brings each task's title and notes up to date with its ticket, in one transaction.
-// It decides on each task and its record as they are now, not as the caller read them, because the
-// feed request that precedes it can take long enough for the user to edit a task. A task that is no
-// longer open is skipped. A field is written only when its text changes, and every change goes in
-// one batch by the user, opened at the first change. It returns that batch, or 0 when nothing changed.
-// Records sit outside the tasks, so undoing the batch leaves them as they are.
-func (s *Service) RefreshTickets(ctx context.Context, tickets []TicketText) (int64, error) {
+// listed holds every key the feed listed. It decides on each task, its refs, and its record as they
+// are now, not as the caller read them, because the feed request that precedes it can take long
+// enough for the user to edit a task. A task is skipped when it is no longer open, when it no
+// longer holds its ticket's key alone among open tasks, or when its refs now hold a second listed
+// key. A field is written only when its text changes, and every change goes in one batch by the
+// user, opened at the first change. It returns that batch, or 0 when nothing changed. Records sit
+// outside the tasks, so undoing the batch leaves them as they are.
+func (s *Service) RefreshTickets(ctx context.Context, listed []string, tickets []TicketText) (int64, error) {
 	for _, tk := range tickets {
 		if strings.TrimSpace(tk.Title) == "" {
 			return 0, fmt.Errorf("%w: ticket for task %d has no title", ErrInvalid, tk.TaskID)
 		}
+		if strings.TrimSpace(tk.Key) == "" {
+			return 0, fmt.Errorf("%w: ticket for task %d has no key", ErrInvalid, tk.TaskID)
+		}
 	}
 	var batch int64
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		tasks, err := readOpenTasks(ctx, tx)
+		if err != nil {
+			return err
+		}
+		match := NewTicketMatch(tasks, listed)
 		for _, tk := range tickets {
 			task, err := liveTask(ctx, tx, tk.TaskID)
 			if errors.Is(err, ErrNotFound) {
@@ -103,7 +116,7 @@ func (s *Service) RefreshTickets(ctx context.Context, tickets []TicketText) (int
 			if err != nil {
 				return err
 			}
-			if task.Status != domain.StatusOpen {
+			if key, ok := match.Key(task.ID); !ok || key != foldTicketKey(tk.Key) {
 				continue
 			}
 			old, err := ticketRecord(ctx, tx, task.ID)

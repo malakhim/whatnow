@@ -1,13 +1,16 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -256,6 +259,73 @@ func TestOpenGivesThePlannerTheTicketFeedsDetails(t *testing.T) {
 	want := `POST /ticket-details {"keys":["ACME-7"]}`
 	if req := <-requests; req != want {
 		t.Errorf("request = %q, want %q", req, want)
+	}
+}
+
+// startDayWithFeed adds a task for ACME-7, points the app's Ticket feed at the address, and starts
+// the day.
+func startDayWithFeed(t *testing.T, a *app.App, addr string) domain.Task {
+	t.Helper()
+	ctx := context.Background()
+	batch, err := a.Service.NewBatch(ctx, domain.ActorUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := a.Service.CreateTask(ctx, batch, service.TaskFields{
+		Title: "Fix ACME-7 login", Refs: []domain.Ref{{Label: "ACME-7"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Integrations.Save(ctx, "ticketfeed", integrations.Update{Values: map[string]string{"url": addr}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Integrations.SetEnabled(ctx, "ticketfeed", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.Planner.StartDay(ctx, 3, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.Service.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestOpenRefreshesTicketTasksWhenTheDayStarts(t *testing.T) {
+	keyring.MockInit()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"tickets": [{"key": "acme-7", "title": "Login fails on Safari", "notes": "Story · In Progress"}]}`)
+	}))
+	defer srv.Close()
+
+	got := startDayWithFeed(t, open(t, filepath.Join(t.TempDir(), "test.db")), srv.URL+"/tickets")
+
+	if got.Title != "Login fails on Safari" || got.Notes != "Story · In Progress" {
+		t.Errorf("task = %q, %q; want the feed's title and notes", got.Title, got.Notes)
+	}
+}
+
+// A hosted app can't reach the test feed's private address, so its refresh fails. Its log shows
+// that the refresh ran, and the day starts anyway.
+func TestOpenHostedRefreshesWhenTheDayStarts(t *testing.T) {
+	keyring.MockInit()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"tickets": [{"key": "acme-7", "title": "Login fails on Safari", "notes": ""}]}`)
+	}))
+	defer srv.Close()
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	got := startDayWithFeed(t, openHosted(t, filepath.Join(t.TempDir(), "h.db"), ""), srv.URL+"/tickets")
+
+	if !strings.Contains(logged.String(), "ticket refresh: ") {
+		t.Errorf("log = %q, want the hosted app's refresh to have run", logged.String())
+	}
+	if got.Title != "Fix ACME-7 login" {
+		t.Errorf("title = %q, want it unchanged after a failed refresh", got.Title)
 	}
 }
 

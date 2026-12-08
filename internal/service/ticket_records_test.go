@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,13 +93,23 @@ func TestTicketRuleNotes(t *testing.T) {
 	}
 }
 
+// ticketKeys gives each test task a ref of its own, since a refresh writes only to a task that
+// holds its ticket's key alone.
+var ticketKeys atomic.Int64
+
 func ticketTask(t *testing.T, svc *service.Service, title, notes string) domain.Task {
 	t.Helper()
-	task, err := svc.CreateTask(context.Background(), newBatch(t, svc, domain.ActorUser), service.TaskFields{Title: title, Notes: notes})
+	ref := domain.Ref{Label: fmt.Sprintf("ACME-%d", ticketKeys.Add(1))}
+	task, err := svc.CreateTask(context.Background(), newBatch(t, svc, domain.ActorUser),
+		service.TaskFields{Title: title, Notes: notes, Refs: []domain.Ref{ref}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return task
+}
+
+func ticketOf(task domain.Task, title, notes string) service.TicketText {
+	return service.TicketText{TaskID: task.ID, Key: task.Refs[0].Label, Title: title, Notes: notes}
 }
 
 func setRecord(t *testing.T, svc *service.Service, id int64, title, notes string) {
@@ -108,13 +119,27 @@ func setRecord(t *testing.T, svc *service.Service, id int64, title, notes string
 	}
 }
 
+// refreshTickets refreshes with a feed that lists exactly the tickets' keys.
 func refreshTickets(t *testing.T, svc *service.Service, tickets ...service.TicketText) int64 {
 	t.Helper()
-	batch, err := svc.RefreshTickets(context.Background(), tickets)
+	return refreshListed(t, svc, keysOf(tickets), tickets...)
+}
+
+func refreshListed(t *testing.T, svc *service.Service, listed []string, tickets ...service.TicketText) int64 {
+	t.Helper()
+	batch, err := svc.RefreshTickets(context.Background(), listed, tickets)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return batch
+}
+
+func keysOf(tickets []service.TicketText) []string {
+	var keys []string
+	for _, tk := range tickets {
+		keys = append(keys, tk.Key)
+	}
+	return keys
 }
 
 func getTask(t *testing.T, svc *service.Service, id int64) domain.Task {
@@ -158,27 +183,45 @@ func wantSameHistory(t *testing.T, svc *service.Service, before [2]int) {
 	}
 }
 
-func TestSetTicketRecordReplacesAndTrims(t *testing.T) {
+func TestCreateTicketTaskRecordsTheTextTheTaskTook(t *testing.T) {
 	svc, _ := newService(t)
-	task := ticketTask(t, svc, "Fix the login", "")
+	ctx := context.Background()
+	batch := newBatch(t, svc, domain.ActorUser)
 
-	if rec := recordOf(t, svc, task.ID); rec != nil {
-		t.Fatalf("a new task has the record %+v", rec)
+	task, err := svc.CreateTicketTask(ctx, batch, service.TaskFields{
+		Title: " Fix the login ", Notes: "Story · To Do\n\n", Refs: []domain.Ref{{Label: "ACME-7"}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	setRecord(t, svc, task.ID, "Fix the login ", "Story · To Do\n\n")
-	setRecord(t, svc, task.ID, " Login fails", "Story · In Progress\n")
 
-	want := &service.TicketRecord{Title: "Login fails", Notes: "Story · In Progress"}
+	want := &service.TicketRecord{Title: "Fix the login", Notes: "Story · To Do"}
 	if diff := cmp.Diff(want, recordOf(t, svc, task.ID)); diff != "" {
 		t.Errorf("record (-want +got):\n%s", diff)
 	}
+	acts, err := svc.BatchActivity(ctx, batch)
+	if err != nil || len(acts) != 1 {
+		t.Errorf("activity %+v, err %v, want the task's creation alone", acts, err)
+	}
 }
 
-func TestSetTicketRecordRefusesAMissingTask(t *testing.T) {
+// The task and its record are one write, so a record that cannot be written leaves no task, and a
+// task is never left to be refreshed as if its ticket text were the user's.
+func TestCreateTicketTaskLeavesNoTaskWhenItsRecordFails(t *testing.T) {
 	svc, _ := newService(t)
-	err := svc.SetTicketRecord(context.Background(), 99, service.TicketRecord{Title: "x"})
-	if !errors.Is(err, service.ErrNotFound) {
-		t.Fatalf("err = %v, want ErrNotFound", err)
+	batch := newBatch(t, svc, domain.ActorUser)
+	if _, err := svc.DB().Exec(`CREATE TRIGGER refuse_record BEFORE INSERT ON ticket_records
+		BEGIN SELECT RAISE(ABORT, 'record refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := svc.CreateTicketTask(context.Background(), batch, service.TaskFields{Title: "Fix the login", Notes: "Story · To Do"})
+
+	if err == nil {
+		t.Fatal("err = nil, want the record's failure")
+	}
+	if tasks, acts := rowCount(t, svc, "tasks"), rowCount(t, svc, "activity"); tasks != 0 || acts != 0 {
+		t.Errorf("tasks %d, activity %d, want none", tasks, acts)
 	}
 }
 
@@ -192,8 +235,8 @@ func TestRefreshTicketsWithNothingNewOpensNoBatch(t *testing.T) {
 	clock.advance(time.Hour)
 
 	batch := refreshTickets(t, svc,
-		service.TicketText{TaskID: recorded.ID, Title: "Fix the login", Notes: "Story · To Do"},
-		service.TicketText{TaskID: legacy.ID, Title: "Fix the cart", Notes: "Story · To Do"})
+		ticketOf(recorded, "Fix the login", "Story · To Do"),
+		ticketOf(legacy, "Fix the cart", "Story · To Do"))
 
 	if batch != 0 {
 		t.Errorf("batch = %d, want 0", batch)
@@ -221,9 +264,9 @@ func TestRefreshTicketsTwoTasksChangeInOneUserBatch(t *testing.T) {
 	clock.advance(time.Hour)
 
 	batch := refreshTickets(t, svc,
-		service.TicketText{TaskID: notesTask.ID, Title: "Fix the login", Notes: "Story · In Progress"},
-		service.TicketText{TaskID: titleTask.ID, Title: "Login fails on Safari", Notes: ""},
-		service.TicketText{TaskID: same.ID, Title: "Fix the cart", Notes: "Story · To Do"})
+		ticketOf(notesTask, "Fix the login", "Story · In Progress"),
+		ticketOf(titleTask, "Login fails on Safari", ""),
+		ticketOf(same, "Fix the cart", "Story · To Do"))
 
 	if batch == 0 {
 		t.Fatal("batch = 0, want a batch")
@@ -282,10 +325,10 @@ func TestRefreshTicketsLeavesTasksThatAreNotOpen(t *testing.T) {
 	history := historyRows(t, svc)
 
 	batch := refreshTickets(t, svc,
-		service.TicketText{TaskID: done.ID, Title: "Fix the login on Safari", Notes: "Story · In Progress"},
-		service.TicketText{TaskID: dropped.ID, Title: "Fix the cart on Safari", Notes: "Story · In Progress"},
-		service.TicketText{TaskID: deleted.ID, Title: "Fix the search on Safari", Notes: "Story · In Progress"},
-		service.TicketText{TaskID: 999, Title: "A ticket with no task", Notes: "Story · In Progress"})
+		ticketOf(done, "Fix the login on Safari", "Story · In Progress"),
+		ticketOf(dropped, "Fix the cart on Safari", "Story · In Progress"),
+		ticketOf(deleted, "Fix the search on Safari", "Story · In Progress"),
+		service.TicketText{TaskID: 999, Key: "ACME-999", Title: "A ticket with no task", Notes: "Story · In Progress"})
 
 	if batch != 0 {
 		t.Errorf("batch = %d, want 0", batch)
@@ -314,17 +357,17 @@ func TestRefreshTicketsDecidesOnTheTaskAsItIsNow(t *testing.T) {
 
 	// The caller listed these tasks before the feed answered, and the user edited them since.
 	b := newBatch(t, svc, domain.ActorUser)
-	if _, err := svc.UpdateTask(ctx, b, task.ID, service.TaskFields{Title: "Login bug (Sam)", Notes: "Story · To Do"}); err != nil {
+	if _, err := svc.UpdateTask(ctx, b, task.ID, service.TaskFields{Title: "Login bug (Sam)", Notes: "Story · To Do", Refs: task.Refs}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.UpdateTask(ctx, b, other.ID, service.TaskFields{Title: "Fix the cart", Notes: "Story · To Do\nAsk Sam"}); err != nil {
+	if _, err := svc.UpdateTask(ctx, b, other.ID, service.TaskFields{Title: "Fix the cart", Notes: "Story · To Do\nAsk Sam", Refs: other.Refs}); err != nil {
 		t.Fatal(err)
 	}
 	history := historyRows(t, svc)
 
 	batch := refreshTickets(t, svc,
-		service.TicketText{TaskID: task.ID, Title: "Fix the login on Safari", Notes: "Story · To Do"},
-		service.TicketText{TaskID: other.ID, Title: "Fix the cart", Notes: "Story · In Progress"})
+		ticketOf(task, "Fix the login on Safari", "Story · To Do"),
+		ticketOf(other, "Fix the cart", "Story · In Progress"))
 
 	if batch != 0 {
 		t.Errorf("batch = %d, want 0: the refresh overwrote an edit", batch)
@@ -346,10 +389,12 @@ func TestRefreshTicketsFailsWholeOnATicketWithNoTitle(t *testing.T) {
 	ctx := context.Background()
 	a, b := ticketTask(t, svc, "Fix the login", ""), ticketTask(t, svc, "Fix the cart", "")
 
-	_, err := svc.RefreshTickets(ctx, []service.TicketText{
-		{TaskID: a.ID, Title: "Fix the login on Safari"},
-		{TaskID: b.ID, Title: " "},
-	})
+	tickets := []service.TicketText{
+		ticketOf(a, "Fix the login on Safari", ""),
+		ticketOf(b, " ", ""),
+	}
+
+	_, err := svc.RefreshTickets(ctx, keysOf(tickets), tickets)
 
 	if !errors.Is(err, service.ErrInvalid) {
 		t.Fatalf("err = %v, want ErrInvalid", err)
@@ -359,6 +404,129 @@ func TestRefreshTicketsFailsWholeOnATicketWithNoTitle(t *testing.T) {
 	}
 	if rec := recordOf(t, svc, a.ID); rec != nil {
 		t.Errorf("record = %+v, want none", rec)
+	}
+}
+
+func TestRefreshTicketsFailsWholeOnATicketWithNoKey(t *testing.T) {
+	svc, _ := newService(t)
+	a, b := ticketTask(t, svc, "Fix the login", ""), ticketTask(t, svc, "Fix the cart", "")
+	noKey := ticketOf(b, "Fix the cart on Safari", "")
+	noKey.Key = " "
+
+	tickets := []service.TicketText{ticketOf(a, "Fix the login on Safari", ""), noKey}
+
+	_, err := svc.RefreshTickets(context.Background(), keysOf(tickets), tickets)
+
+	if !errors.Is(err, service.ErrInvalid) {
+		t.Fatalf("err = %v, want ErrInvalid", err)
+	}
+	if got := getTask(t, svc, a.ID); got.Title != "Fix the login" {
+		t.Errorf("title = %q, want the refresh to change nothing", got.Title)
+	}
+}
+
+func TestRefreshTicketsLeavesATaskThatNoLongerHoldsTheKeyAlone(t *testing.T) {
+	svc, _ := newService(t)
+	ctx := context.Background()
+	replaced := ticketTask(t, svc, "Fix the login", "Story · To Do")
+	shared := ticketTask(t, svc, "Fix the cart", "Story · To Do")
+	cleared := ticketTask(t, svc, "Fix the search", "Story · To Do")
+
+	// The caller matched each ticket to its task before the feed answered, and the user changed the
+	// task's refs since.
+	b := newBatch(t, svc, domain.ActorUser)
+	otherKey := []domain.Ref{{Label: "ACME-900"}}
+	if _, err := svc.UpdateTask(ctx, b, replaced.ID, service.TaskFields{Title: replaced.Title, Notes: replaced.Notes, Refs: otherKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpdateTask(ctx, b, cleared.ID, service.TaskFields{Title: cleared.Title, Notes: cleared.Notes}); err != nil {
+		t.Fatal(err)
+	}
+	// A ref compares upper-cased, as a ticket's key does.
+	lower := []domain.Ref{{Label: strings.ToLower(shared.Refs[0].Label)}}
+	if _, err := svc.CreateTask(ctx, b, service.TaskFields{Title: "Same ticket", Refs: lower}); err != nil {
+		t.Fatal(err)
+	}
+	history := historyRows(t, svc)
+	before := map[int64]domain.Task{}
+	for _, task := range []domain.Task{replaced, shared, cleared} {
+		before[task.ID] = getTask(t, svc, task.ID)
+	}
+
+	batch := refreshTickets(t, svc,
+		ticketOf(replaced, "Unrelated title", "Unrelated notes"),
+		ticketOf(shared, "Unrelated title", "Unrelated notes"),
+		ticketOf(cleared, "Unrelated title", "Unrelated notes"))
+
+	if batch != 0 {
+		t.Errorf("batch = %d, want 0", batch)
+	}
+	wantSameHistory(t, svc, history)
+	for id, want := range before {
+		if diff := cmp.Diff(want, getTask(t, svc, id)); diff != "" {
+			t.Errorf("task %d changed (-before +after):\n%s", id, diff)
+		}
+	}
+	for _, id := range []int64{replaced.ID, shared.ID, cleared.ID} {
+		if rec := recordOf(t, svc, id); rec != nil {
+			t.Errorf("task %d got the record %+v", id, rec)
+		}
+	}
+}
+
+func TestRefreshTicketsLeavesATaskThatNowHoldsTwoListedKeys(t *testing.T) {
+	svc, _ := newService(t)
+	ctx := context.Background()
+	two := ticketTask(t, svc, "Fix the login", "Story · To Do")
+	one := ticketTask(t, svc, "Fix the cart", "Story · To Do")
+	// The caller matched each ticket to its task before the feed answered, and the user added a
+	// second key since. Only the first extra key is listed.
+	listedExtra, unlistedExtra := "ACME-901", "ACME-902"
+	b := newBatch(t, svc, domain.ActorUser)
+	for _, c := range []struct {
+		task  domain.Task
+		extra string
+	}{{two, listedExtra}, {one, unlistedExtra}} {
+		refs := append([]domain.Ref{}, c.task.Refs...)
+		refs = append(refs, domain.Ref{Label: c.extra})
+		fields := service.TaskFields{Title: c.task.Title, Notes: c.task.Notes, Refs: refs}
+		if _, err := svc.UpdateTask(ctx, b, c.task.ID, fields); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed := []string{two.Refs[0].Label, one.Refs[0].Label, listedExtra}
+
+	refreshListed(t, svc, listed,
+		ticketOf(two, "Unrelated title", "Unrelated notes"),
+		ticketOf(one, "Fix the cart on Safari", "Story · To Do"))
+
+	if got := getTask(t, svc, two.ID); got.Title != "Fix the login" || got.Notes != "Story · To Do" {
+		t.Errorf("task with two listed keys = %q, %q, want it left alone", got.Title, got.Notes)
+	}
+	if rec := recordOf(t, svc, two.ID); rec != nil {
+		t.Errorf("task with two listed keys got the record %+v", rec)
+	}
+	if got := getTask(t, svc, one.ID); got.Title != "Fix the cart on Safari" {
+		t.Errorf("task with one listed key = %q, want the ticket's title", got.Title)
+	}
+}
+
+func TestRefreshTicketsWritesATaskThatHoldsItsKeyAmongOthers(t *testing.T) {
+	svc, _ := newService(t)
+	task := ticketTask(t, svc, "Fix FLEX1-666 login", "")
+	b := newBatch(t, svc, domain.ActorUser)
+	refs := []domain.Ref{{Label: "https://example.com/other"}, {Label: strings.ToLower(task.Refs[0].Label)}, task.Refs[0]}
+	if _, err := svc.UpdateTask(context.Background(), b, task.ID, service.TaskFields{Title: task.Title, Notes: task.Notes, Refs: refs}); err != nil {
+		t.Fatal(err)
+	}
+
+	batch := refreshTickets(t, svc, ticketOf(task, "Login fails on Safari", ""))
+
+	if batch == 0 {
+		t.Fatal("batch = 0, want the task written")
+	}
+	if got := getTask(t, svc, task.ID); got.Title != "Login fails on Safari" {
+		t.Errorf("title = %q, want the ticket's", got.Title)
 	}
 }
 
@@ -381,10 +549,12 @@ func TestRefreshTicketsRollsBackEveryWriteWhenOneFails(t *testing.T) {
 	before := counts()
 	clock.advance(time.Hour)
 
-	batch, err := svc.RefreshTickets(ctx, []service.TicketText{
-		{TaskID: a.ID, Title: "Fix the login", Notes: "Story · In Progress"},
-		{TaskID: b.ID, Title: "Fix the cart", Notes: "Story · To Do"},
-	})
+	tickets := []service.TicketText{
+		ticketOf(a, "Fix the login", "Story · In Progress"),
+		ticketOf(b, "Fix the cart", "Story · To Do"),
+	}
+
+	batch, err := svc.RefreshTickets(ctx, keysOf(tickets), tickets)
 
 	if err == nil || !strings.Contains(err.Error(), "record refused") {
 		t.Fatalf("err = %v, want the refused record", err)
@@ -415,8 +585,8 @@ func TestRefreshTicketsIgnoresTrailingWhitespace(t *testing.T) {
 	clock.advance(time.Hour)
 
 	batch := refreshTickets(t, svc,
-		service.TicketText{TaskID: recorded.ID, Title: "Fix the login ", Notes: "Story · To Do\n"},
-		service.TicketText{TaskID: legacy.ID, Title: "Fix the cart\n", Notes: "Story · To Do \n\n"})
+		ticketOf(recorded, "Fix the login ", "Story · To Do\n"),
+		ticketOf(legacy, "Fix the cart\n", "Story · To Do \n\n"))
 
 	if batch != 0 {
 		t.Errorf("batch = %d, want 0", batch)
