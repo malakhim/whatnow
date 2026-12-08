@@ -334,6 +334,55 @@ func TestUndoLastLeavesThisTurnAlone(t *testing.T) {
 	}
 }
 
+func TestUndoLastCutsLongNotesInTheSnapshotsAndKeepsThemWholeInStorage(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	long := strings.Repeat("a", 5000)
+	task := f.task(t, service.TaskFields{Title: "Fix the login", Notes: long})
+	results(t, f, call("c1", "update_task", map[string]any{"task_id": task.ID, "changes": []map[string]string{
+		{"field": "feeling", "value": "dreading it"}}}))
+	batch, err := f.svc.LastUndoableBatch(ctx, domain.ActorAgent, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := results(t, f, call("c2", "undo_last", map[string]any{}))
+	if got[0].IsError {
+		t.Fatal(got[0].Content)
+	}
+
+	var read struct {
+		Undone []struct {
+			Before, After map[string]any
+		}
+	}
+	if err := json.Unmarshal([]byte(got[0].Content), &read); err != nil {
+		t.Fatal(err)
+	}
+	if len(read.Undone) != 1 {
+		t.Fatalf("undone = %d changes, want 1", len(read.Undone))
+	}
+	wantCut := strings.Repeat("a", 3999) + "…"
+	for side, snap := range map[string]map[string]any{"before": read.Undone[0].Before, "after": read.Undone[0].After} {
+		if snap["notes"] != wantCut || snap["notes_cut"] != true {
+			t.Errorf("%s notes = %.20q…, notes_cut = %v; want the cut and its mark", side, snap["notes"], snap["notes_cut"])
+		}
+	}
+	acts, err := f.svc.BatchActivity(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range acts {
+		if !strings.Contains(string(a.Before), long) || !strings.Contains(string(a.After), long) {
+			t.Errorf("stored activity %d lost the notes the undo restores from", a.ID)
+		}
+	}
+	after, _ := f.svc.GetTask(ctx, task.ID)
+	if after.Notes != long || after.Feeling != "" {
+		t.Errorf("after the undo: notes = %d characters, feeling = %q", len(after.Notes), after.Feeling)
+	}
+}
+
 // askDetails runs one ticket_details call and returns what the model got back and the chip.
 func askDetails(t *testing.T, f *fixture, keys []string) (llm.ToolResult, domain.ToolUse) {
 	t.Helper()

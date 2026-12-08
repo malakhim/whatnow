@@ -8,3 +8,6 @@ func SetModelTimeout(d time.Duration) (restore func()) {
 	modelTimeout = d
 	return func() { modelTimeout = old }
 }
+
+// OnQueued sets fn to run when a start or replan finds another one running and waits its turn.
+func (p *Planner) OnQueued(fn func()) { p.queued = fn }

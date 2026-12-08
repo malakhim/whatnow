@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -606,11 +607,58 @@ func undoLast(ctx context.Context, t *turn, _ json.RawMessage) (string, any, err
 	if err != nil {
 		return "", nil, err
 	}
+	shown, err := cutSnapshots(acts)
+	if err != nil {
+		return "", nil, err
+	}
 	if err := a.svc.Undo(ctx, batch); err != nil {
 		return "", nil, err
 	}
 	a.hub.PublishUndone(batch)
 	return "Undid the last change", struct {
 		Undone []domain.Activity `json:"undone"`
-	}{acts}, nil
+	}{shown}, nil
+}
+
+// cutSnapshots returns acts as the model reads them: a task snapshot whose notes run over the
+// limit gets them cut, as briefOf cuts them, and a notes_cut mark. The stored activity stays whole,
+// because an undo restores a task from it.
+func cutSnapshots(acts []domain.Activity) ([]domain.Activity, error) {
+	out := slices.Clone(acts)
+	for i, a := range out {
+		if a.Entity != "task" {
+			continue
+		}
+		var err error
+		if out[i].Before, err = cutTaskSnapshot(a.Before); err != nil {
+			return nil, err
+		}
+		if out[i].After, err = cutTaskSnapshot(a.After); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// cutTaskSnapshot cuts the notes of one task snapshot. It returns a null or unreadable snapshot as
+// it is, and so a snapshot whose notes fit.
+func cutTaskSnapshot(snapshot json.RawMessage) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(snapshot, &fields) != nil || fields == nil {
+		return snapshot, nil
+	}
+	var notes string
+	if json.Unmarshal(fields["notes"], &notes) != nil {
+		return snapshot, nil
+	}
+	cut, ok := facts.CutNotes(notes)
+	if !ok {
+		return snapshot, nil
+	}
+	var err error
+	if fields["notes"], err = json.Marshal(cut); err != nil {
+		return nil, err
+	}
+	fields["notes_cut"] = json.RawMessage("true")
+	return json.Marshal(fields)
 }

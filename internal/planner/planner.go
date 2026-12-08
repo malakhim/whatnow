@@ -37,7 +37,12 @@ type Planner struct {
 	loc    *time.Location
 	now    func() time.Time
 	// mu runs one replan at a time, so plan versions follow the order of what triggered them.
+	// StartDay holds it from the check of the day to the first plan, so no other start or replan
+	// makes a plan while the refresh still changes the notes.
 	mu sync.Mutex
+	// queued, when set, runs as a start or replan finds mu held and is about to wait for it. A test
+	// uses it to know the caller is queued, since nothing else shows that a caller is waiting.
+	queued func()
 	// fills keeps reflection writers to one per day.
 	fills *fills
 	// details looks up live ticket details. It is nil until SetTicketDetails sets it.
@@ -73,6 +78,17 @@ type state struct {
 
 // Date is today's date in the user's time zone.
 func (p *Planner) Date() domain.Date { return facts.Today(p.now(), p.loc) }
+
+// lock takes mu for a start or replan.
+func (p *Planner) lock() {
+	if p.mu.TryLock() {
+		return
+	}
+	if p.queued != nil {
+		p.queued()
+	}
+	p.mu.Lock()
+}
 
 // gather reads the current state. withModel also builds a client and loads settings; without it,
 // the facts use the default end of day.
