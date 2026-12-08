@@ -96,6 +96,42 @@ func TestReplanSeesWhatWasMovedByHand(t *testing.T) {
 	}
 }
 
+func TestReplanDoesNotShowADeletedTaskInThePlanOrTheMoves(t *testing.T) {
+	f, a, b, c := planned(t)
+	ctx := context.Background()
+	if _, err := f.planner.Move(ctx, c.ID, domain.TierCould); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.planner.Move(ctx, b.ID, domain.TierMust); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := f.svc.NewBatch(ctx, domain.ActorUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.DeleteTask(ctx, batch, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.model.replies = []any{map[string]any{
+		"entries": []any{entry(a.ID, domain.TierShould), entry(c.ID, domain.TierCould)}, "opening": "ok"}}
+
+	if _, err := f.planner.Replan(ctx, domain.TriggerEdit, "x"); err != nil {
+		t.Fatal(err)
+	}
+	sys := system(f.model.sent[1])
+	if strings.Contains(sys, "#2") {
+		t.Errorf("system prompt names the deleted task #2")
+	}
+	for _, want := range []string{
+		"must: (none)\nshould: #1\ncould: #3\n",
+		"Moved by hand today, oldest first:\n- #3 \"c\" from unplanned to could\n",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt is missing %q", want)
+		}
+	}
+}
+
 func TestMoveRejects(t *testing.T) {
 	ctx := context.Background()
 	if _, err := newFixture(t).planner.Move(ctx, 1, domain.TierMust); !errors.Is(err, planner.ErrNoDay) {

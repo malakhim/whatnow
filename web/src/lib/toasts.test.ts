@@ -68,14 +68,34 @@ describe('Toasts', () => {
 		const t = new Toasts();
 		t.show('Pushed', 3);
 		vi.advanceTimersByTime(3000);
-		t.pause(t.items[0].id);
+		t.pause(t.items[0].id, 'pointer');
 		vi.advanceTimersByTime(60_000);
 		expect(t.items).toMatchObject([{ paused: true }]);
 
-		t.resume(t.items[0].id);
+		t.resume(t.items[0].id, 'pointer');
 		vi.advanceTimersByTime(1999);
 		expect(t.items.length).toBe(1);
 		vi.advanceTimersByTime(1);
+		expect(t.items.length).toBe(0);
+	});
+	it('Should stay paused until every hold is let go', () => {
+		const t = new Toasts();
+		t.show('Deleted: call mom', 3);
+		const id = t.items[0].id;
+		t.pause(id, 'pointer');
+		t.pause(id, 'focus');
+		t.resume(id, 'pointer');
+		vi.advanceTimersByTime(60_000);
+		expect(t.items).toMatchObject([{ paused: true }]);
+
+		t.pause(id, 'pointer');
+		t.resume(id, 'focus');
+		vi.advanceTimersByTime(60_000);
+		expect(t.items).toMatchObject([{ paused: true }]);
+
+		t.resume(id, 'pointer');
+		expect(t.items).toMatchObject([{ paused: false }]);
+		vi.advanceTimersByTime(5000);
 		expect(t.items.length).toBe(0);
 	});
 

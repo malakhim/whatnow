@@ -62,8 +62,9 @@ Most likely to be questioned first:
 
 ## Web
 
-No Go code, route, or schema changes. Hosted whatnow already sends every `/api/v1/` route to the
-signed-in user's API.
+No route or schema changes. Hosted whatnow already sends every `/api/v1/` route to the
+signed-in user's API. The planner changes only what it shows the AI: it skips a deleted task in the
+latest plan and in the moves by hand, and its replan reason for a deleted must names no task.
 
 - `web/src/lib/api.ts` gains `deleteTask(id)`, which sends `DELETE /tasks/{id}` and returns the
   mutation, beside `setStatus`.
@@ -76,11 +77,12 @@ signed-in user's API.
 
 ## Testing
 
-- **Go:** no new tests, since no Go code changes. Existing tests already cover each server rule: the
-  delete and undo route (`TestEditStatusDeleteAndUndo`), lists that omit a deleted task
-  (`TestDeletedTaskIsGone`), blockers that omit one (`TestListBlockersHidesDeletedTasks`), the
-  replan when a must is deleted (the "deleted a must" case in `triggers_internal_test.go`), and the
-  ticket offered again (`TestATicketPullOffersWhatIsntOnTheListAndWritesNothing`).
+- **Go:** two new planner tests cover what the AI sees: the "deleted a must" case in
+  `triggers_internal_test.go`, and `TestReplanDoesNotShowADeletedTaskInThePlanOrTheMoves`. Existing
+  tests cover the other server rules: the delete and undo route (`TestEditStatusDeleteAndUndo`),
+  lists that omit a deleted task (`TestDeletedTaskIsGone`), blockers that omit one
+  (`TestListBlockersHidesDeletedTasks`), and the ticket offered again
+  (`TestATicketPullOffersWhatIsntOnTheListAndWritesNothing`).
 - **Playwright:** `web/e2e/today.spec.ts` covers the menu with Delete last, no dialog on click, the
   toast, the card leaving today, and Undo returning it to the should tier. It also covers a deleted
   task's absence from the All and Dropped filters, and a dropped card that shows Restore and no
