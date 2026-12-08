@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -95,6 +96,33 @@ func (*desk) Pull(context.Context, integrations.Config, time.Time, time.Time) []
 	return nil
 }
 
+// listing is a ticket integration that can refresh, such as the Ticket feed. It needs no fields, so
+// switching it on makes it ready. Its refresh lists tickets, or fails with err, and counts its calls.
+// An empty id means "feed".
+type listing struct {
+	id      string
+	tickets []integrations.Ticket
+	err     error
+	calls   int
+}
+
+func (l *listing) ID() string {
+	if l.id == "" {
+		return "feed"
+	}
+	return l.id
+}
+func (*listing) Name() string                 { return "Feed" }
+func (*listing) Pulls() integrations.Pulls    { return integrations.PullsTickets }
+func (*listing) Fields() []integrations.Field { return nil }
+func (*listing) Pull(context.Context, integrations.Config, time.Time, time.Time) []integrations.Source {
+	return nil
+}
+func (l *listing) Refresh(context.Context, integrations.Config) ([]integrations.Ticket, error) {
+	l.calls++
+	return l.tickets, l.err
+}
+
 func ticket(key string) integrations.Ticket {
 	return integrations.Ticket{Key: key, Title: key + " do it", Notes: "notes for " + key, URL: "https://jira.test/browse/" + key}
 }
@@ -105,6 +133,7 @@ type env struct {
 	hub    *stream.Hub
 	fake   *fake
 	board  *board
+	feed   *listing
 	db     *sql.DB
 }
 
@@ -114,7 +143,7 @@ func newEnv(t *testing.T) env {
 	return newEnvWith(t, func(*sql.DB) secrets.Store { return secrets.Keychain{} })
 }
 
-func newEnvWith(t *testing.T, vaultFor func(*sql.DB) secrets.Store) env {
+func newEnvWith(t *testing.T, vaultFor func(*sql.DB) secrets.Store, extra ...integrations.Integration) env {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -126,7 +155,9 @@ func newEnvWith(t *testing.T, vaultFor func(*sql.DB) secrets.Store) env {
 	hub := stream.NewHub()
 	f := &fake{feeds: map[string][]integrations.Event{}}
 	b := &board{}
-	return env{runner: integrations.NewRunner(db, svc, hub, loc, clock, vaultFor(db), f, b, &desk{}), svc: svc, hub: hub, fake: f, board: b, db: db}
+	feed := &listing{}
+	all := append([]integrations.Integration{f, b, &desk{}, feed}, extra...)
+	return env{runner: integrations.NewRunner(db, svc, hub, loc, clock, vaultFor(db), all...), svc: svc, hub: hub, fake: f, board: b, feed: feed, db: db}
 }
 
 func at(hour int) time.Time { return time.Date(2026, 10, 5, hour, 0, 0, 0, loc) }
@@ -558,7 +589,7 @@ func TestViewsSayWhatEachIntegrationPulls(t *testing.T) {
 	for _, v := range views {
 		got[v.ID] = v.Pulls
 	}
-	if diff := cmp.Diff(map[string]integrations.Pulls{"fake": "events", "board": "tickets", "desk": "tickets"}, got); diff != "" {
+	if diff := cmp.Diff(map[string]integrations.Pulls{"fake": "events", "board": "tickets", "desk": "tickets", "feed": "tickets"}, got); diff != "" {
 		t.Errorf("pulls (-want +got):\n%s", diff)
 	}
 }
@@ -842,5 +873,357 @@ func TestTicketDetailsPassOnToTheNextIntegrationWhenOneHasNoAddressButFailOnAnyO
 	skip.err = errors.New("the details server is slow")
 	if _, err := r.TicketDetails(ctx, []string{"ABC-1"}); err == nil || errors.Is(err, integrations.ErrNoDetails) || next.calls != 1 {
 		t.Errorf("err = %v, second called %d times", err, next.calls)
+	}
+}
+
+func feedTicket(key, title, notes string) integrations.Ticket {
+	return integrations.Ticket{Key: key, Title: title, Notes: notes}
+}
+
+// setUpFeed switches the refreshing feed on and has it list tickets.
+func (e env) setUpFeed(t *testing.T, tickets ...integrations.Ticket) {
+	t.Helper()
+	if _, err := e.runner.SetEnabled(context.Background(), "feed", true); err != nil {
+		t.Fatal(err)
+	}
+	e.feed.tickets = tickets
+}
+
+func (e env) refresh(t *testing.T) {
+	t.Helper()
+	if err := e.runner.RefreshTickets(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// noted makes an open task with notes and the given ref labels.
+func (e env) noted(t *testing.T, title, notes string, refs ...string) domain.Task {
+	t.Helper()
+	ctx := context.Background()
+	batch, err := e.svc.NewBatch(ctx, domain.ActorUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rs []domain.Ref
+	for _, r := range refs {
+		rs = append(rs, domain.Ref{Label: r})
+	}
+	tk, err := e.svc.CreateTask(ctx, batch, service.TaskFields{Title: title, Notes: notes, Refs: rs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tk
+}
+
+func (e env) get(t *testing.T, id int64) domain.Task {
+	t.Helper()
+	tk, err := e.svc.GetTask(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tk
+}
+
+// recordOf is what the refresh last wrote to a task, or nil when it has no record.
+func (e env) recordOf(t *testing.T, id int64) *service.TicketRecord {
+	t.Helper()
+	var r service.TicketRecord
+	err := e.db.QueryRow(`SELECT title, notes FROM ticket_records WHERE task_id = ?`, id).Scan(&r.Title, &r.Notes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &r
+}
+
+func TestRefreshTicketsUpdatesATaskFromATypedKey(t *testing.T) {
+	e := newEnv(t)
+	e.setUpFeed(t, feedTicket("flex1-666", "Login fails on Safari", "Story · In Progress"))
+	task := e.noted(t, "Fix FLEX1-666 login", "", "FLEX1-666")
+
+	e.refresh(t)
+
+	got := e.get(t, task.ID)
+	if got.Title != "Login fails on Safari" || got.Notes != "Story · In Progress" {
+		t.Errorf("title %q, notes %q", got.Title, got.Notes)
+	}
+}
+
+func TestRefreshTicketsMatchesPastThePickListsCap(t *testing.T) {
+	e := newEnv(t)
+	var tickets []integrations.Ticket
+	for i := 1; i <= 60; i++ {
+		key := fmt.Sprintf("ACME-%d", i)
+		tickets = append(tickets, feedTicket(key, "Ticket "+key, ""))
+	}
+	e.setUpFeed(t, tickets...)
+	task := e.task(t, "Old title", false, "ACME-55")
+
+	e.refresh(t)
+
+	if got := e.get(t, task.ID).Title; got != "Ticket ACME-55" {
+		t.Errorf("title = %q", got)
+	}
+}
+
+func TestRefreshTicketsCountsOnlyOpenTasksAndListedKeys(t *testing.T) {
+	e := newEnv(t)
+	e.setUpFeed(t, feedTicket("ACME-7", "Seven", ""))
+	// A task's other refs don't stop it, and a closed task that holds the key isn't another holder.
+	task := e.task(t, "Old title", false, "ACME-99", "acme-7")
+	e.task(t, "Finished", true, "ACME-7")
+
+	e.refresh(t)
+
+	if got := e.get(t, task.ID).Title; got != "Seven" {
+		t.Errorf("title = %q", got)
+	}
+}
+
+func TestRefreshTicketsTakesTheFirstTicketOfARepeatedKey(t *testing.T) {
+	e := newEnv(t)
+	e.setUpFeed(t, feedTicket("acme-7", "First", ""), feedTicket(" ACME-7 ", "Second", ""))
+	task := e.task(t, "Old title", false, "ACME-7")
+
+	e.refresh(t)
+
+	if got := e.get(t, task.ID).Title; got != "First" {
+		t.Errorf("title = %q", got)
+	}
+}
+
+func TestRefreshTicketsLeavesAloneATaskItCannotNameOneTicketFor(t *testing.T) {
+	seven := feedTicket("ACME-7", "Seven", "New notes")
+	eight := feedTicket("ACME-8", "Eight", "New notes")
+	cases := map[string]struct {
+		feed  []integrations.Ticket
+		setUp func(t *testing.T, e env) []domain.Task
+	}{
+		"Two listed keys on one task": {
+			feed: []integrations.Ticket{seven, eight},
+			setUp: func(t *testing.T, e env) []domain.Task {
+				return []domain.Task{e.task(t, "Both", false, "ACME-7", "ACME-8")}
+			},
+		},
+		"One key on two tasks": {
+			feed: []integrations.Ticket{seven},
+			setUp: func(t *testing.T, e env) []domain.Task {
+				return []domain.Task{e.task(t, "First", false, "ACME-7"), e.task(t, "Second", false, "acme-7")}
+			},
+		},
+		"A ticket that left the feed": {
+			feed: []integrations.Ticket{eight},
+			setUp: func(t *testing.T, e env) []domain.Task {
+				return []domain.Task{e.task(t, "Gone", false, "ACME-7")}
+			},
+		},
+		"A task with no ref": {
+			feed: []integrations.Ticket{seven},
+			setUp: func(t *testing.T, e env) []domain.Task {
+				return []domain.Task{e.task(t, "Plain", false)}
+			},
+		},
+		"A done task": {
+			feed: []integrations.Ticket{seven},
+			setUp: func(t *testing.T, e env) []domain.Task {
+				return []domain.Task{e.task(t, "Finished", true, "ACME-7")}
+			},
+		},
+		"A dropped task": {
+			feed: []integrations.Ticket{seven},
+			setUp: func(t *testing.T, e env) []domain.Task {
+				tk := e.task(t, "Dropped", false, "ACME-7")
+				batch, err := e.svc.NewBatch(context.Background(), domain.ActorUser)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.svc.SetTaskStatus(context.Background(), batch, tk.ID, domain.StatusDropped); err != nil {
+					t.Fatal(err)
+				}
+				return []domain.Task{tk}
+			},
+		},
+		"A deleted task": {
+			feed: []integrations.Ticket{seven},
+			setUp: func(t *testing.T, e env) []domain.Task {
+				tk := e.task(t, "Deleted", false, "ACME-7")
+				batch, err := e.svc.NewBatch(context.Background(), domain.ActorUser)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := e.svc.DeleteTask(context.Background(), batch, tk.ID); err != nil {
+					t.Fatal(err)
+				}
+				return nil
+			},
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.setUpFeed(t, c.feed...)
+			tasks := c.setUp(t, e)
+			before := map[int64]domain.Task{}
+			for _, tk := range tasks {
+				before[tk.ID] = e.get(t, tk.ID)
+			}
+			batches := e.lastBatch(t)
+
+			e.refresh(t)
+
+			for id, was := range before {
+				if got := e.get(t, id); got.Title != was.Title || got.Notes != was.Notes {
+					t.Errorf("task %d: title %q, notes %q; was %q, %q", id, got.Title, got.Notes, was.Title, was.Notes)
+				}
+				if rec := e.recordOf(t, id); rec != nil {
+					t.Errorf("task %d got the record %+v", id, rec)
+				}
+			}
+			if e.lastBatch(t) != batches {
+				t.Error("the refresh opened a batch")
+			}
+		})
+	}
+}
+
+func TestRefreshTicketsAsksNoFeedThatIsOff(t *testing.T) {
+	e := newEnv(t)
+	e.feed.tickets = []integrations.Ticket{feedTicket("ACME-7", "Seven", "")}
+	task := e.task(t, "Old title", false, "ACME-7")
+	batches := e.lastBatch(t)
+
+	e.refresh(t)
+
+	if e.feed.calls != 0 || e.get(t, task.ID).Title != "Old title" || e.lastBatch(t) != batches {
+		t.Errorf("calls %d, title %q", e.feed.calls, e.get(t, task.ID).Title)
+	}
+
+	e.setUpFeed(t, e.feed.tickets...)
+	e.refresh(t)
+	if e.feed.calls != 1 || e.get(t, task.ID).Title != "Seven" {
+		t.Errorf("once on: calls %d, title %q", e.feed.calls, e.get(t, task.ID).Title)
+	}
+}
+
+func TestRefreshTicketsChangesNothingWhenTheFeedFails(t *testing.T) {
+	e := newEnv(t)
+	applied, stop := e.hub.Subscribe("batch.applied")
+	defer stop()
+	e.setUpFeed(t, feedTicket("ACME-7", "Seven", ""))
+	e.feed.err = errors.New("Can't reach the ticket feed — is it running?")
+	task := e.task(t, "Old title", false, "ACME-7")
+	batches := e.lastBatch(t)
+
+	err := e.runner.RefreshTickets(context.Background())
+
+	if err == nil || err.Error() != "Can't reach the ticket feed — is it running?" {
+		t.Errorf("err = %v", err)
+	}
+	if e.get(t, task.ID).Title != "Old title" || e.lastBatch(t) != batches || len(applied) != 0 {
+		t.Errorf("title %q, published %d", e.get(t, task.ID).Title, len(applied))
+	}
+}
+
+func TestRefreshTicketsPublishesOneUserBatchFromTheTickets(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	applied, stop := e.hub.Subscribe("batch.applied")
+	defer stop()
+	e.setUpFeed(t, feedTicket("ACME-7", "Seven, renamed", "Story · In Progress"), feedTicket("ACME-8", "Eight, renamed", ""))
+	e.noted(t, "Seven", "Story · To Do", "ACME-7")
+	e.noted(t, "Eight", "", "ACME-8")
+
+	e.refresh(t)
+
+	if len(applied) != 1 {
+		t.Fatalf("published %d messages, want 1", len(applied))
+	}
+	m := <-applied
+	got, ok := m.Data.(stream.BatchApplied)
+	if !ok || got.Source != stream.SourceTickets || got.BatchID != e.lastBatch(t) || len(got.Activity) != 2 {
+		t.Errorf("published %+v", m.Data)
+	}
+	var actor string
+	if err := e.db.QueryRowContext(ctx, `SELECT actor FROM batches WHERE id = ?`, got.BatchID).Scan(&actor); err != nil || actor != string(domain.ActorUser) {
+		t.Errorf("actor %q, err %v", actor, err)
+	}
+
+	e.refresh(t)
+	if len(applied) != 0 || e.lastBatch(t) != got.BatchID {
+		t.Errorf("a refresh with nothing new published %d messages", len(applied))
+	}
+}
+
+func TestRefreshTicketsAsksEveryFeedThatIsOnAndPublishesOneBatch(t *testing.T) {
+	second := &listing{id: "second"}
+	e := newEnvWith(t, func(*sql.DB) secrets.Store { return secrets.Keychain{} }, second)
+	applied, stop := e.hub.Subscribe("batch.applied")
+	defer stop()
+	e.setUpFeed(t, feedTicket("ACME-7", "Seven, renamed", ""), feedTicket("ACME-9", "Nine from the first", ""))
+	if _, err := e.runner.SetEnabled(context.Background(), "second", true); err != nil {
+		t.Fatal(err)
+	}
+	second.tickets = []integrations.Ticket{feedTicket("ACME-8", "Eight, renamed", ""), feedTicket("ACME-9", "Nine from the second", "")}
+	seven := e.noted(t, "Seven", "", "ACME-7")
+	eight := e.noted(t, "Eight", "", "ACME-8")
+	nine := e.noted(t, "Nine", "", "ACME-9")
+
+	e.refresh(t)
+
+	if e.feed.calls != 1 || second.calls != 1 {
+		t.Errorf("asked %d and %d times, want once each", e.feed.calls, second.calls)
+	}
+	titles := []string{e.get(t, seven.ID).Title, e.get(t, eight.ID).Title, e.get(t, nine.ID).Title}
+	if diff := cmp.Diff([]string{"Seven, renamed", "Eight, renamed", "Nine from the first"}, titles); diff != "" {
+		t.Errorf("titles (-want +got):\n%s", diff)
+	}
+	if len(applied) != 1 {
+		t.Fatalf("published %d messages, want 1", len(applied))
+	}
+	got, ok := (<-applied).Data.(stream.BatchApplied)
+	if !ok || got.Source != stream.SourceTickets || got.BatchID != e.lastBatch(t) || len(got.Activity) != 3 {
+		t.Errorf("published %+v", got)
+	}
+}
+
+func TestAddRecordsATickedFeedTicketSoTheNextRefreshReplacesItsText(t *testing.T) {
+	e := newEnv(t)
+	e.setUpFeed(t)
+	_, tasks, err := e.runner.Add(context.Background(), "feed", []integrations.Ticket{feedTicket("ACME-7", "Fix the login", "Story · To Do")})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("tasks %+v, err %v", tasks, err)
+	}
+	want := &service.TicketRecord{Title: "Fix the login", Notes: "Story · To Do"}
+	if diff := cmp.Diff(want, e.recordOf(t, tasks[0].ID)); diff != "" {
+		t.Errorf("record (-want +got):\n%s", diff)
+	}
+
+	e.feed.tickets = []integrations.Ticket{feedTicket("ACME-7", "Fix the login", "Story · In Progress")}
+	e.refresh(t)
+
+	if got := e.get(t, tasks[0].ID).Notes; got != "Story · In Progress" {
+		t.Errorf("notes = %q", got)
+	}
+}
+
+func TestAddFromAnotherIntegrationLeavesNoRecordSoTheRefreshAddsTheFeedsText(t *testing.T) {
+	e := newEnv(t)
+	e.setUpBoard(t)
+	e.setUpFeed(t)
+	_, tasks, err := e.runner.Add(context.Background(), "board", []integrations.Ticket{feedTicket("ACME-9", "Jira title", "From Jira")})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("tasks %+v, err %v", tasks, err)
+	}
+	if rec := e.recordOf(t, tasks[0].ID); rec != nil {
+		t.Errorf("record = %+v, want none", rec)
+	}
+
+	e.feed.tickets = []integrations.Ticket{feedTicket("ACME-9", "Jira title", "Story · To Do")}
+	e.refresh(t)
+
+	if got := e.get(t, tasks[0].ID).Notes; got != "From Jira\n\nStory · To Do" {
+		t.Errorf("notes = %q", got)
 	}
 }

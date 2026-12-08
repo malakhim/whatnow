@@ -127,6 +127,7 @@ func Open(o Options) (*App, error) {
 		Integrations: integrations.NewRunner(db, svc, hub, loc, o.Now, vault, pulls...),
 	}
 	plans.SetTicketDetails(a.Integrations.TicketDetails)
+	plans.SetTicketRefresh(a.Integrations.RefreshTickets)
 
 	ctx, stop := context.WithCancel(context.Background())
 	a.stop = stop

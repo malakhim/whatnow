@@ -77,6 +77,12 @@ func titleFromRaw(raw string) string {
 }
 
 func (s *Service) CreateTask(ctx context.Context, batch int64, f TaskFields) (domain.Task, error) {
+	return s.createTask(ctx, batch, f, nil)
+}
+
+// createTask lets alsoWrite join the task's transaction, so what it writes commits or rolls back
+// with the task.
+func (s *Service) createTask(ctx context.Context, batch int64, f TaskFields, alsoWrite func(*sql.Tx, domain.Task) error) (domain.Task, error) {
 	if err := f.normalize(); err != nil {
 		return domain.Task{}, err
 	}
@@ -92,7 +98,13 @@ func (s *Service) CreateTask(ctx context.Context, batch int64, f TaskFields) (do
 		if err := insertTask(ctx, tx, &t); err != nil {
 			return err
 		}
-		return record(ctx, tx, batch, actionCreate, entityTask, t.ID, nil, t)
+		if err := record(ctx, tx, batch, actionCreate, entityTask, t.ID, nil, t); err != nil {
+			return err
+		}
+		if alsoWrite == nil {
+			return nil
+		}
+		return alsoWrite(tx, t)
 	})
 	return t, err
 }

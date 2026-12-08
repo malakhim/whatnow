@@ -31,8 +31,13 @@ type planReply struct {
 // Replan makes a new version of today's plan and publishes it as plan.updated. It returns ErrNoDay
 // if today hasn't started, and ErrConflict if it's already wrapped: a wrapped day is never replanned.
 func (p *Planner) Replan(ctx context.Context, trigger domain.Trigger, reason string) (domain.Plan, error) {
-	p.mu.Lock()
+	p.lock()
 	defer p.mu.Unlock()
+	return p.replan(ctx, trigger, reason)
+}
+
+// replan is Replan for a caller that holds p.mu.
+func (p *Planner) replan(ctx context.Context, trigger domain.Trigger, reason string) (domain.Plan, error) {
 	st, err := p.gather(ctx, true)
 	if err != nil {
 		return domain.Plan{}, err

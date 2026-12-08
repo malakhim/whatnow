@@ -19,6 +19,7 @@ func TestWipeEmptiesEveryTableButKeepsTheSchema(t *testing.T) {
 	for _, q := range []string{
 		`INSERT INTO tasks (id, title, raw_text, created_by, created_at, updated_at) VALUES (1, 'a', 'a', 'user', 'x', 'x'), (2, 'b', 'b', 'user', 'x', 'x')`,
 		`INSERT INTO blockers (task_id, blocked_by_id) VALUES (1, 2)`,
+		`INSERT INTO ticket_records (task_id, title, notes) VALUES (1, 'a', 'Story · To Do')`,
 		`INSERT INTO batches (actor, created_at) VALUES ('user', 'x')`,
 		`INSERT INTO settings (id, body) VALUES (1, '{}')`,
 	} {

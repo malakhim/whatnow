@@ -74,6 +74,7 @@ const (
 	SourceChat    Source = "chat"
 	SourceCleanup Source = "cleanup"
 	SourceTriage  Source = "triage"
+	SourceTickets Source = "tickets"
 )
 
 // BatchApplied is the batch.applied payload, sent after every write.

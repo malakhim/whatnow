@@ -282,3 +282,32 @@ func TestStartingAgainMakesTheMissingFirstPlan(t *testing.T) {
 		t.Errorf("starting a planned day: err = %v, want ErrConflict", err)
 	}
 }
+
+func TestPlanAndWhatNowPromptsCarryNotesAndTheSizeHint(t *testing.T) {
+	f := newFixture(t)
+	a := f.task(t, service.TaskFields{Title: "Fix the login", Notes: "Acceptance:\n\n- users stay signed in"})
+	f.model.replies = []any{
+		map[string]any{"entries": []any{entry(a.ID, domain.TierShould)}, "opening": "hi"},
+		pick(a.ID, "go"),
+	}
+	f.start(t, 3, "")
+	ctx := context.Background()
+	if _, err := f.planner.Replan(ctx, domain.TriggerUser, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.planner.WhatNow(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, name := range []string{"plan", "what now"} {
+		sys := system(f.model.sent[i])
+		for _, want := range []string{"how big the task is", "#1 Fix the login\n  - notes:\n    Acceptance:\n    - users stay signed in\n"} {
+			if !strings.Contains(sys, want) {
+				t.Errorf("%s prompt lacks %q:\n%s", name, want, sys)
+			}
+		}
+	}
+	if !strings.Contains(system(f.model.sent[0]), "ticket's description and acceptance criteria") {
+		t.Error("plan instructions don't say that notes can hold a ticket's text")
+	}
+}

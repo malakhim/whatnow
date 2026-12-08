@@ -64,6 +64,12 @@ func Facts(f facts.Facts) string {
 		for _, tl := range tf.Tickets {
 			fmt.Fprintf(&b, "  - ticket %s: %s\n", tl.Label, tl.Text)
 		}
+		if lines := facts.NoteLines(tf.Notes); len(lines) > 0 {
+			b.WriteString("  - notes:\n")
+			for _, l := range lines {
+				fmt.Fprintf(&b, "    %s\n", l)
+			}
+		}
 	}
 	if f.TicketsUnavailable {
 		b.WriteString("Ticket details aren't available just now.\n")
